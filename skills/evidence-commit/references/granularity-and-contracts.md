@@ -66,3 +66,33 @@ Validating the working directory (`cwd`) and then running `git commit` has three
 ### Verbatim Quote Integrity & Privacy Rules
 - Every `  | <line>` in the commit message corresponds to exact bytes `[start_byte, end_byte)` in the captured stream (excluding `\r\n` or `\n`), with **no** `.trim()`, tab substitution, or silent `[REDACTED]` mutation.
 - Lines containing ANSI escape codes (`\x1b`), bare `\r` carriage-return overwrites, invalid UTF-8, normalized local home-directory paths (`os.homedir()`), or high-confidence credential tokens (`ghp_...`, `gho_...`, `github_pat_...`, `sk-...` >= 20 chars, `AKIA...`, private key headers) cause commit assembly to **hard-fail** without printing the sensitive value to logs.
+
+---
+
+## 4. Typed Evidence Guarantees & Trust Boundaries
+
+**Content binding (`Evidence-ID`) and claim verification are orthogonal.** Including a hash in `Evidence-ID` proves byte integrity relative to the stored canonical payload; it does not automatically establish semantic adequacy or general correctness.
+
+| Evidence Type | Mechanically Established | Not Established |
+| :--- | :--- | :--- |
+| **Execution log** | Exact captured `stdout`/`stderr` bytes and exit code from frozen snapshot | Test adequacy or absence of trivial/mocked assertions |
+| **Tree-bound source quote** | Exact raw Git blob bytes and line coordinates at frozen `P` or `T` | Semantic accuracy of the author's prose explanation |
+| **Screenshot / MP4 video** | Attachment SHA-256 digest and bounded container-profile validity | That the recording was genuinely captured from revision `T` |
+| **AI provenance trailers** | Integrity of recorded attribution and declared review target `(P, T)` | Model identity or session independence (always `self-attested`) |
+| **Mermaid PR diagram** | Nothing semantic (illustrative PR documentation only) | Correspondence with real control or data flow |
+| **Lean 4 formal proof** | Required theorems pass pinned kernel + axiom policy against a trusted challenge | Informal requirement fidelity or non-Lean runtime equivalence |
+
+### Isolation, Atomicity & Portability Boundaries
+- **Snapshot isolation vs. hermetic sandboxing:** `--mode snapshot` isolates the filesystem tree from unstaged working-tree edits, but is **not** an OS/network security sandbox against hostile code. Reserve stronger claims (`hermetic`, `sandboxed`) for modes that enforce OS/network isolation.
+- **Post-commit drift detection:** `proof_commit.mjs commit` verifies `git cat-file commit HEAD` immediately after committing (`tree === T`, `parent === P`, exact message bytes). If a hook mutates the commit, `proof_commit.mjs` fails closed and refuses to certify it as a valid evidence commit.
+- **Portability contract:** A fresh clone months later retains **Git-native permanent verifiability** for commit trailers (`Evidence-Schema`, `Evidence-ID`, `Code-Quote`, `AI-*`, `UI-Evidence`) and exact source blobs in Git history. Full **bundle verifiability** (raw `stdout`/`stderr` logs, local `manifest.json`, optional bound notes, hosted media bytes) relies on locally retained bundles under `<git-common-dir>/proof-commit/` or the published revision-bound GitHub PR report.
+
+---
+
+## 5. Mermaid Diagrams in Pull Requests (Illustrative Only)
+
+Use Mermaid fenced blocks (` ```mermaid `) **only in GitHub PR descriptions** when explaining non-trivial architecture, state transitions, or control/data flow:
+
+- **Never emit Mermaid into Git commit messages or `Evidence-ID`.** Plain `git log` does not render Mermaid, and diagrams may legitimately be refined during PR discussion without amending commit history.
+- **Always separate illustration from verified evidence:** Place diagrams under an explicit PR heading such as `## Explanation (illustrative; not machine-verified)` outside the managed `<!-- evidence-commit-report:start -->` block.
+- **Ground diagrams with tree-bound code citations:** Pair non-trivial diagrams with exact `quote-code` references pointing to the committed implementation rather than relying on fragile symbol-existence checks (which pass even when edges invert real execution order).
