@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import {
+  assertGitOid,
   canonicalJson,
   compareContributorOrdinal,
   computeEvidenceId,
@@ -33,6 +34,17 @@ import {
   splitSourceLinesExact,
   validateQuoteNote,
 } from "./lib/code_quotes.mjs";
+import {
+  ALLOWED_REVIEW_CONTEXTS,
+  assertSameModelReviewSeparation,
+  contributorIdentityKey,
+  formatCommitReviewMarkdown,
+  formatContributorMarkdown,
+  formatContributorTrailer,
+  loadLocalPrContributors,
+  normalizeV3ContributorsRole,
+  saveLocalPrContributors,
+} from "./lib/provenance.mjs";
 import { withRunLockSync } from "./lib/run_lock.mjs";
 
 export {
@@ -226,59 +238,59 @@ function assertSingleLineStructuralField(rawVal, fieldLabel, maxLen = 240) {
   return trimmed;
 }
 
-function cleanReviewerToken(val, fieldLabel) {
+function cleanReviewerToken(val, fieldLabel, flagLabel = "--reviewed-by") {
   const rawStr = String(val ?? "");
   if (FORBIDDEN_DISPLAY_CTRL_RE.test(rawStr)) {
     throw new Error(
-      `Invalid --reviewed-by ${fieldLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
+      `Invalid ${flagLabel} ${fieldLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
     );
   }
   const cleaned = rawStr.replace(/\s+/g, " ").trim();
   if (!cleaned) {
     throw new Error(
-      `Invalid --reviewed-by: missing ${fieldLabel}. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
+      `Invalid ${flagLabel}: missing ${fieldLabel}. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
   if (!/^[\x20-\x7e]+$/.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} must use printable ASCII characters only.`,
+      `Invalid ${flagLabel}: ${fieldLabel} must use printable ASCII characters only.`,
     );
   }
   if (cleaned.length > 80) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} exceeds 80 characters (${cleaned.length}). Keep model and harness concise.`,
+      `Invalid ${flagLabel}: ${fieldLabel} exceeds 80 characters (${cleaned.length}). Keep model and harness concise.`,
     );
   }
   if (/[`|\[\]]/.test(cleaned) || cleaned.includes("<!--") || cleaned.includes("-->")) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} contains forbidden backtick, pipe, bracket, or HTML comment marker characters.`,
+      `Invalid ${flagLabel}: ${fieldLabel} contains forbidden backtick, pipe, bracket, or HTML comment marker characters.`,
     );
   }
   if (/(?:^|\s)(?:via|@)(?:\s|$)/i.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} contains ambiguous separator tokens ("via" or "@"); pass one "<model> via <harness>" pair per item.`,
+      `Invalid ${flagLabel}: ${fieldLabel} contains ambiguous separator tokens ("via" or "@"); pass one "<model> via <harness>" pair per item.`,
     );
   }
   if (RESERVED_TRAILER_INLINE_RE.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} must not contain reserved commit trailer keywords.`,
+      `Invalid ${flagLabel}: ${fieldLabel} must not contain reserved commit trailer keywords.`,
     );
   }
-  scanPublicTextPrivacy(cleaned, `reviewed_by_${fieldLabel}`);
+  scanPublicTextPrivacy(cleaned, `contributor_${fieldLabel}`);
   return cleaned;
 }
 
-export function parseReviewerSpec(rawSpec) {
+export function parseReviewerSpec(rawSpec, flagLabel = "--reviewed-by") {
   const rawStr = String(rawSpec ?? "");
   if (FORBIDDEN_DISPLAY_CTRL_RE.test(rawStr)) {
     throw new Error(
-      'Invalid --reviewed-by: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".',
+      `Invalid ${flagLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
     );
   }
   const trimmed = rawStr.trim();
   if (!trimmed) {
     throw new Error(
-      'Invalid --reviewed-by: value cannot be empty. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".',
+      `Invalid ${flagLabel}: value cannot be empty. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
   let modelRaw = null;
@@ -295,15 +307,15 @@ export function parseReviewerSpec(rawSpec) {
   } else if (atMatch) {
     [, modelRaw, harnessRaw] = atMatch;
   } else {
-    scanPublicTextPrivacy(trimmed, "reviewed_by_spec");
+    scanPublicTextPrivacy(trimmed, "contributor_spec");
     throw new Error(
-      'Invalid --reviewed-by syntax: must specify both model and harness using "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".',
+      `Invalid ${flagLabel} syntax: must specify both model and harness using "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
 
   return {
-    harness: cleanReviewerToken(harnessRaw, "harness"),
-    model: cleanReviewerToken(modelRaw, "model"),
+    harness: cleanReviewerToken(harnessRaw, "harness", flagLabel),
+    model: cleanReviewerToken(modelRaw, "model", flagLabel),
   };
 }
 
@@ -1115,10 +1127,12 @@ const SUBCOMMAND_FLAGS = {
     "allow-different-probe-cmd",
     "case",
     "granularity",
+    "implemented-by",
     "max-lines",
     "no-ui-impact",
     "pick-after",
     "pick-before",
+    "planned-by",
     "reviewed-by",
     "run-id",
     "scope",
@@ -1133,27 +1147,35 @@ const SUBCOMMAND_FLAGS = {
     "allow-partial-commits",
     "allow-private-unverified-assets",
     "base",
+    "clear-contributors",
     "clear-reviewers",
     "closes",
     "draft",
     "gh-bin",
+    "implemented-by",
+    "planned-by",
     "repo",
+    "reviewed-base",
     "reviewed-by",
+    "reviewed-head",
     "skip-push-check",
     "summary",
     "title",
   ]),
   "quote-code": new Set(["clear", "lines", "note", "path", "ref", "run-id"]),
   record: new Set(["mode", "overlay", "phase", "run-id", "timeout-ms"]),
+  "record-review": new Set(["by", "clear", "context", "parent", "run-id", "tree"]),
   stage: new Set(["files", "reset-index"]),
   verify: new Set([
     "allow-different-probe-cmd",
     "case",
     "granularity",
+    "implemented-by",
     "max-lines",
     "no-ui-impact",
     "pick-after",
     "pick-before",
+    "planned-by",
     "reviewed-by",
     "run-id",
     "scope",
@@ -1166,7 +1188,14 @@ const SUBCOMMAND_FLAGS = {
 
 function parseFlags(argv, subcommand = null) {
   const flags = {};
-  const multi = { files: [], overlay: [], "reviewed-by": [] };
+  const multi = {
+    files: [],
+    "implemented-by": [],
+    overlay: [],
+    "planned-by": [],
+    "reviewed-by": [],
+  };
+  const multiKeys = new Set(["files", "implemented-by", "overlay", "planned-by", "reviewed-by"]);
   const boolFlags = new Set([
     "reset-index",
     "help",
@@ -1177,6 +1206,7 @@ function parseFlags(argv, subcommand = null) {
     "allow-private-unverified-assets",
     "skip-push-check",
     "clear",
+    "clear-contributors",
     "clear-reviewers",
     "allow-different-probe-cmd",
   ]);
@@ -1214,7 +1244,7 @@ function parseFlags(argv, subcommand = null) {
       const key = arg.slice(2, eqIdx);
       const val = arg.slice(eqIdx + 1);
       checkAllowedKey(key);
-      if (key === "files" || key === "overlay" || key === "reviewed-by") {
+      if (multiKeys.has(key)) {
         multi[key].push(val);
       } else if (boolFlags.has(key)) {
         if (val !== "true" && val !== "false") {
@@ -1226,7 +1256,7 @@ function parseFlags(argv, subcommand = null) {
       }
       continue;
     }
-    if (arg === "--files" || arg === "--overlay" || arg === "--reviewed-by") {
+    if (arg.startsWith("--") && multiKeys.has(arg.slice(2))) {
       const key = arg.slice(2);
       checkAllowedKey(key);
       const startLen = multi[key].length;
@@ -1263,12 +1293,13 @@ Subcommands:
   stage       --files <relpath...> [--reset-index]
   init        [--case "<acceptance condition>"] [--mode snapshot|workspace] [--run-id <id>]
   record      --phase before|after [--overlay <test-relpath...>] [--mode snapshot|workspace] [--timeout-ms <n>] [--run-id <id>] -- <exe> [args...]
-  quote-code  --ref P|T --path <repo-relpath> --lines <N-M> [--note "<text>"] [--run-id <id>] | --clear [--run-id <id>]
-  attach-ui   [--before <imgPath>] --after <imgPath> --route <route> --viewport <WxH> [--theme <t>] [--notes "<text>"] [--new-surface-reason "<text>"] [--run-id <id>]
-  verify      --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--reviewed-by "<model> via <harness>"...] [--run-id <id>]
-  commit      --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--reviewed-by "<model> via <harness>"...] [--run-id <id>]
-  publish-pr  [--base <branch>] [--repo <[host/]owner/repo>] [--title "<title>"] [--summary "<text>"] [--reviewed-by "<model> via <harness>"...] [--clear-reviewers] [--closes <n>] [--draft] [--allow-custom-origin] [--allow-private-unverified-assets] [--allow-partial-commits] [--skip-push-check] [--gh-bin <path>]
-  inspect     [<commit-oid>]
+  quote-code    --ref P|T --path <repo-relpath> --lines <N-M> [--note "<text>"] [--run-id <id>] | --clear [--run-id <id>]
+  record-review --by "<model> via <harness>" --tree <oid> --parent <oid|none> [--context separate_session] [--run-id <id>] | --clear [--run-id <id>]
+  attach-ui     [--before <mediaPath>] --after <mediaPath> --route <route> --viewport <WxH> [--theme <t>] [--notes "<text>"] [--new-surface-reason "<text>"] [--run-id <id>]
+  verify        --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--run-id <id>]
+  commit        --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--run-id <id>]
+  publish-pr    [--base <branch>] [--repo <[host/]owner/repo>] [--title "<title>"] [--summary "<text>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--reviewed-base <oid> --reviewed-head <oid>] [--clear-reviewers|--clear-contributors] [--closes <n>] [--draft] [--allow-custom-origin] [--allow-private-unverified-assets] [--allow-partial-commits] [--skip-push-check] [--gh-bin <path>]
+  inspect       [<commit-oid> | --run [--run-id <id>]]
 `);
 }
 
@@ -1725,59 +1756,6 @@ function invokeGhCli(cwd, ghArgs, ghOverride, ghHost = "github.com") {
   return res;
 }
 
-function loadLocalPrReviewers(commonDir, repoSlug, baseBranch, headOid) {
-  if (!/^[0-9a-f]{40,64}$/.test(headOid)) return [];
-  const prStateFile = path.join(commonDir, "proof-commit", "pr", `${headOid}.json`);
-  if (!fs.existsSync(prStateFile)) return [];
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(prStateFile, "utf8"));
-  } catch {
-    throw new Error(
-      `Corrupted local PR reviewer state at ${prStateFile}; pass --clear-reviewers to reset.`,
-    );
-  }
-  if (data.head_oid !== headOid || !data.entries || typeof data.entries !== "object") {
-    throw new Error(`Corrupted local PR reviewer state at ${prStateFile}.`);
-  }
-  const slotKey = `${repoSlug.toLowerCase()}#${baseBranch}`;
-  return normalizeReviewers(data.entries[slotKey] || []);
-}
-
-function saveLocalPrReviewers(commonDir, repoSlug, baseBranch, headOid, reviewers) {
-  if (!/^[0-9a-f]{40,64}$/.test(headOid)) return;
-  const prDir = path.join(commonDir, "proof-commit", "pr");
-  const prStateFile = path.join(prDir, `${headOid}.json`);
-  let entries = {};
-  if (fs.existsSync(prStateFile)) {
-    try {
-      const existing = JSON.parse(fs.readFileSync(prStateFile, "utf8"));
-      if (existing && existing.head_oid === headOid && existing.entries && typeof existing.entries === "object") {
-        entries = { ...existing.entries };
-      }
-    } catch {
-      if (reviewers.length > 0) {
-        throw new Error(`Corrupted local PR reviewer state at ${prStateFile}; pass --clear-reviewers to reset.`);
-      }
-    }
-  }
-  const slotKey = `${repoSlug.toLowerCase()}#${baseBranch}`;
-  if (reviewers.length === 0) {
-    delete entries[slotKey];
-  } else {
-    entries[slotKey] = reviewers;
-  }
-  if (Object.keys(entries).length === 0) {
-    fs.rmSync(prStateFile, { force: true });
-    return;
-  }
-  fs.mkdirSync(prDir, { recursive: true });
-  writeFileAtomic(
-    prStateFile,
-    Buffer.from(`${JSON.stringify({ entries, head_oid: headOid }, null, 2)}\n`, "utf8"),
-  );
-}
-
 function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappingEvidenceId = null) {
   if (manifest.commit_oid !== oid) {
     throw new Error(`Bundle commit_oid (${manifest.commit_oid}) != ${oid}`);
@@ -2104,7 +2082,35 @@ function normalizeHostedUrlsForComparison(reportInner, expectedAltTags = []) {
 
 async function cmdPublishPr(argv) {
   const { flags, multi } = parseFlags(argv, "publish-pr");
-  const prExtraReviewers = normalizeReviewers(multi["reviewed-by"]);
+  if (flags["clear-reviewers"] && flags["clear-contributors"]) {
+    throw new Error("`--clear-reviewers` and `--clear-contributors` cannot be combined.");
+  }
+  const hasAnyAddContributorFlag =
+    multi["planned-by"].length > 0 ||
+    multi["implemented-by"].length > 0 ||
+    multi["reviewed-by"].length > 0 ||
+    flags["reviewed-base"] !== undefined ||
+    flags["reviewed-head"] !== undefined;
+  if ((flags["clear-reviewers"] || flags["clear-contributors"]) && hasAnyAddContributorFlag) {
+    throw new Error(
+      "Cannot combine `--clear-reviewers` or `--clear-contributors` with contributor add/target options in the same invocation.",
+    );
+  }
+  const hasReviewedBase = flags["reviewed-base"] !== undefined;
+  const hasReviewedHead = flags["reviewed-head"] !== undefined;
+  if (hasReviewedBase !== hasReviewedHead) {
+    throw new Error("`--reviewed-base` and `--reviewed-head` must be provided together.");
+  }
+  if (hasReviewedBase && multi["reviewed-by"].length === 0) {
+    throw new Error("`--reviewed-base` and `--reviewed-head` require at least one `--reviewed-by`.");
+  }
+  const prExtraPlanned = normalizeV3ContributorsRole(multi["planned-by"], "planning", parseReviewerSpec);
+  const prExtraImplemented = normalizeV3ContributorsRole(
+    multi["implemented-by"],
+    "implementation",
+    parseReviewerSpec,
+  );
+  const prExtraReviewers = normalizeV3ContributorsRole(multi["reviewed-by"], "review", parseReviewerSpec);
   const validatedExplicitTitle = flags.title
     ? assertSingleLineStructuralField(flags.title, "pr_title", 240)
     : null;
@@ -2435,12 +2441,62 @@ async function cmdPublishPr(argv) {
       existingHosted.set(altTag, bodyUrl);
     }
   }
+  const effectiveBaseOid =
+    remoteBaseOid ||
+    git(repoRoot, ["rev-parse", "--verify", `${baseRangeRef}^{commit}`]).stdout.trim();
+  if (hasReviewedBase) {
+    const reqBase = assertGitOid(flags["reviewed-base"], "reviewed-base");
+    const reqHead = assertGitOid(flags["reviewed-head"], "reviewed-head");
+    if (reqBase !== effectiveBaseOid || reqHead !== headOid) {
+      throw new Error(
+        `STALE_PR_REVIEW_TARGET: declared review pair (${reqBase.slice(0, 12)}..${reqHead.slice(0, 12)}) does not match verified PR comparison (${effectiveBaseOid.slice(0, 12)}..${headOid.slice(0, 12)}).`,
+      );
+    }
+  }
+
   const qualifiedPrKeySlug = `${effectiveHost}/${repoSlug}`;
-  const priorLocalPrReviewers = flags["clear-reviewers"]
-    ? []
-    : loadLocalPrReviewers(commonDir, qualifiedPrKeySlug, baseBranch, headOid);
-  const branchReviewers = normalizeReviewers([...priorLocalPrReviewers, ...prExtraReviewers]);
-  saveLocalPrReviewers(commonDir, qualifiedPrKeySlug, baseBranch, headOid, branchReviewers);
+  const priorLocal = flags["clear-contributors"]
+    ? {
+        contributors: { implementation: [], planning: [], review: [] },
+        reviewTargetRecorded: false,
+      }
+    : loadLocalPrContributors(
+        commonDir,
+        qualifiedPrKeySlug,
+        baseBranch,
+        headOid,
+        effectiveBaseOid,
+        parseReviewerSpec,
+      );
+  const mergeRoleIdempotent = (priorList, extraList, roleName) => {
+    const byKey = new Map();
+    for (const item of priorList) byKey.set(contributorIdentityKey(item), item);
+    for (const item of extraList) byKey.set(contributorIdentityKey(item), item);
+    return normalizeV3ContributorsRole([...byKey.values()], roleName, parseReviewerSpec);
+  };
+  const branchContributors = {
+    implementation: mergeRoleIdempotent(
+      priorLocal.contributors.implementation,
+      prExtraImplemented,
+      "implementation",
+    ),
+    planning: mergeRoleIdempotent(priorLocal.contributors.planning, prExtraPlanned, "planning"),
+    review: flags["clear-reviewers"]
+      ? []
+      : mergeRoleIdempotent(priorLocal.contributors.review, prExtraReviewers, "review"),
+  };
+  const branchReviewTargetRecorded =
+    branchContributors.review.length > 0 &&
+    (hasReviewedBase || (priorLocal.reviewTargetRecorded && prExtraReviewers.length === 0));
+  saveLocalPrContributors(
+    commonDir,
+    qualifiedPrKeySlug,
+    baseBranch,
+    headOid,
+    effectiveBaseOid,
+    { contributors: branchContributors, reviewTargetRecorded: branchReviewTargetRecorded },
+    writeFileAtomic,
+  );
 
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "evcommit-pr-"));
 
@@ -2464,9 +2520,22 @@ async function cmdPublishPr(argv) {
     } else if (process.env.PROOF_COMMIT_MOCK_ASSET_MAP) {
       sectionLines.push("- **Asset byte check:** `MOCKED (PROOF_COMMIT_MOCK_ASSET_MAP)`");
     }
-    if (branchReviewers.length > 0) {
+    if (branchContributors.planning.length > 0) {
       sectionLines.push(
-        `- **Branch AI-Reviewed-By:** ${branchReviewers.map(formatReviewerMarkdown).join(", ")} _(self-attested)_`,
+        `- **Branch AI-Planned-By:** ${branchContributors.planning.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+      );
+    }
+    if (branchContributors.implementation.length > 0) {
+      sectionLines.push(
+        `- **Branch AI-Implemented-By:** ${branchContributors.implementation.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+      );
+    }
+    if (branchContributors.review.length > 0) {
+      const reviewTag = branchReviewTargetRecorded
+        ? `_(self-attested; base/head comparison \`${effectiveBaseOid.slice(0, 12)}..${headOid.slice(0, 12)}\` recorded)_`
+        : "_(self-attested)_";
+      sectionLines.push(
+        `- **Branch AI-Reviewed-By:** ${branchContributors.review.map(formatContributorMarkdown).join(", ")} ${reviewTag}`,
       );
     }
     if (missingCommits.length > 0) {
@@ -2478,10 +2547,12 @@ async function cmdPublishPr(argv) {
     for (const item of verifiedBundles) {
       const { bundleDir, manifest, oid, subject } = item;
       const shortSha = oid.slice(0, 8);
-      const commitReviewers =
-        manifest.schema_version >= 3
-          ? manifest.contributors?.review || []
-          : normalizeReviewers(manifest.reviewers || []);
+      const isV3 = manifest.schema_version >= 3;
+      const commitPlanners = isV3 ? manifest.contributors?.planning || [] : [];
+      const commitImplementers = isV3 ? manifest.contributors?.implementation || [] : [];
+      const commitReviewers = isV3
+        ? manifest.contributors?.review || []
+        : normalizeReviewers(manifest.reviewers || []);
       const oneLineSubject = collapseInlineWhitespace(subject);
       const oneLineWhy = collapseInlineWhitespace(manifest.why || "");
       const oneLineCase = collapseInlineWhitespace(manifest.case_name || "");
@@ -2492,9 +2563,19 @@ async function cmdPublishPr(argv) {
         `- **Case:** ${safeInlineCode(oneLineCase)}`,
         `- **Why:** ${safeInlineCode(oneLineWhy)}`,
       );
+      if (commitPlanners.length > 0) {
+        sectionLines.push(
+          `- **AI-Planned-By:** ${commitPlanners.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+        );
+      }
+      if (commitImplementers.length > 0) {
+        sectionLines.push(
+          `- **AI-Implemented-By:** ${commitImplementers.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+        );
+      }
       if (commitReviewers.length > 0) {
         sectionLines.push(
-          `- **AI-Reviewed-By:** ${commitReviewers.map(formatReviewerMarkdown).join(", ")}`,
+          `- **AI-Reviewed-By:** ${commitReviewers.map((r) => formatCommitReviewMarkdown(r, isV3)).join(", ")}`,
         );
       }
 
@@ -3246,7 +3327,89 @@ async function cmdQuoteCode(argv) {
   );
 }
 
-function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []) {
+async function cmdRecordReview(argv) {
+  const { flags } = parseFlags(argv, "record-review");
+  const { repoRoot, gitDir, parentOid } = resolveRepoContext();
+  const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
+  const liveTree = git(repoRoot, ["write-tree"]).stdout.trim();
+
+  if (flags.clear) {
+    if (
+      flags.by !== undefined ||
+      flags.tree !== undefined ||
+      flags.parent !== undefined ||
+      flags.context !== undefined
+    ) {
+      throw new Error("`record-review --clear` cannot be combined with --by, --tree, --parent, or --context.");
+    }
+    withRunLockSync(runDir, () => {
+      const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (freshState.parent_oid !== parentOid || freshState.tree_oid !== liveTree) {
+        throw new Error("Active run frozen parent/tree drifted since init; re-run init.");
+      }
+      freshState.recorded_reviews = [];
+      saveRunState(statePath, freshState);
+    });
+    process.stdout.write("RECORD_REVIEW_CLEARED count=0\n");
+    return;
+  }
+
+  if (!flags.by || !flags.tree || flags.parent === undefined) {
+    throw new Error(
+      '`record-review` requires `--by "<model> via <harness>" --tree <reviewed-tree-oid> --parent <reviewed-parent-oid|none>` (or `--clear`).',
+    );
+  }
+  const parsedSpec = parseReviewerSpec(flags.by, "--by");
+  const reviewedTree = assertGitOid(flags.tree, "tree");
+  const reviewedParent =
+    flags.parent === "none" ? null : assertGitOid(flags.parent, "parent", { allowNull: false });
+  if (flags.context !== undefined && !ALLOWED_REVIEW_CONTEXTS.has(flags.context)) {
+    throw new Error(
+      `Invalid --context "${flags.context}": allowed values are ${[...ALLOWED_REVIEW_CONTEXTS].join(", ")}.`,
+    );
+  }
+
+  let savedCount = 0;
+  withRunLockSync(runDir, () => {
+    const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (freshState.parent_oid !== parentOid) {
+      throw new Error(
+        `HEAD drifted since init (expected ${freshState.parent_oid}, got ${parentOid}). Re-run init.`,
+      );
+    }
+    if (freshState.tree_oid !== liveTree) {
+      throw new Error(
+        `Staged tree drifted since init (expected ${freshState.tree_oid.slice(0, 12)}, got ${liveTree.slice(0, 12)}). Re-run init.`,
+      );
+    }
+    if (reviewedTree !== liveTree || reviewedParent !== parentOid) {
+      throw new Error(
+        `STALE_REVIEW_TARGET: declared review target (parent=${reviewedParent ? reviewedParent.slice(0, 12) : "none"}, tree=${reviewedTree.slice(0, 12)}) does not match frozen active run (parent=${parentOid ? parentOid.slice(0, 12) : "none"}, tree=${liveTree.slice(0, 12)}).`,
+      );
+    }
+    const entry = {
+      harness: parsedSpec.harness,
+      model: parsedSpec.model,
+      ...(flags.context ? { review_context: flags.context } : {}),
+      reviewed_parent_oid: reviewedParent,
+      reviewed_tree_oid: reviewedTree,
+    };
+    const nextReviews = normalizeV3ContributorsRole(
+      [...(freshState.recorded_reviews || []), entry],
+      "review",
+      parseReviewerSpec,
+    );
+    freshState.recorded_reviews = nextReviews;
+    saveRunState(statePath, freshState);
+    savedCount = nextReviews.length;
+  });
+
+  process.stdout.write(
+    `RECORD_REVIEW_OK model=${parsedSpec.model} harness=${parsedSpec.harness} tree=${reviewedTree.slice(0, 12)} parent=${reviewedParent ? reviewedParent.slice(0, 12) : "none"} count=${savedCount}\n`,
+  );
+}
+
+function buildValidatedCommitPlan(repoCtx, runBundle, flags, multiContributors = {}) {
   const { repoRoot, parentOid } = repoCtx;
   const { runDir, state } = runBundle;
 
@@ -3374,7 +3537,34 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
       cleanUiNotes = assertSingleLineStructuralField(state.ui.notes, "ui.notes", 240);
     }
   }
-  const reviewers = normalizeReviewers(extraReviewers);
+  const rawExtraReviewers = Array.isArray(multiContributors)
+    ? multiContributors
+    : multiContributors["reviewed-by"] || [];
+  const rawPlanned = Array.isArray(multiContributors) ? [] : multiContributors["planned-by"] || [];
+  const rawImplemented = Array.isArray(multiContributors)
+    ? []
+    : multiContributors["implemented-by"] || [];
+
+  const v3Planned = normalizeV3ContributorsRole(rawPlanned, "planning", parseReviewerSpec);
+  const v3Implemented = normalizeV3ContributorsRole(
+    rawImplemented,
+    "implementation",
+    parseReviewerSpec,
+  );
+  const recordedReviews = normalizeV3ContributorsRole(
+    Array.isArray(state.recorded_reviews) ? state.recorded_reviews : [],
+    "review",
+    parseReviewerSpec,
+  );
+  for (const r of recordedReviews) {
+    if (r.reviewed_tree_oid !== liveTree || r.reviewed_parent_oid !== parentOid) {
+      throw new Error(
+        `STALE_REVIEW_TARGET: recorded review by "${r.model} via ${r.harness}" targets (parent=${r.reviewed_parent_oid ? r.reviewed_parent_oid.slice(0, 12) : "none"}, tree=${r.reviewed_tree_oid?.slice(0, 12)}) instead of current (parent=${parentOid ? parentOid.slice(0, 12) : "none"}, tree=${liveTree.slice(0, 12)}). Re-review and re-run \`record-review\`.`,
+      );
+    }
+  }
+  assertSameModelReviewSeparation(recordedReviews, v3Implemented);
+
   const sourceQuotes = Array.isArray(state.source_quotes) ? state.source_quotes : [];
   if (sourceQuotes.length > 0) {
     revalidateSourceQuotes({
@@ -3395,21 +3585,40 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
     return fs.statSync(p).size;
   };
 
-  const hasV3Feature = sourceQuotes.length > 0 || state.ui?.after?.kind === "video";
+  const hasV3Feature =
+    sourceQuotes.length > 0 ||
+    v3Planned.length > 0 ||
+    v3Implemented.length > 0 ||
+    recordedReviews.length > 0 ||
+    state.ui?.after?.kind === "video";
+
+  // Keep legacy v2 normalizeReviewers for pure v2 commits; in v3 enforce strict duplicate rejection
+  const legacyReviewers = hasV3Feature ? [] : normalizeReviewers(rawExtraReviewers);
+  const v3UnboundReviewers = hasV3Feature
+    ? normalizeV3ContributorsRole(rawExtraReviewers, "review", parseReviewerSpec)
+    : [];
+
   const schemaVersion = hasV3Feature
     ? 3
-    : reviewers.length > 0 || Boolean(noUiImpactReason) || Boolean(cleanUiNotes)
+    : legacyReviewers.length > 0 || Boolean(noUiImpactReason) || Boolean(cleanUiNotes)
       ? 2
       : 1;
 
   let canonicalPayload;
   let v3Contributors = null;
   if (schemaVersion === 3) {
-    if (reviewers.length > 0) {
-      const sortedV3Rev = [...reviewers]
-        .map((r) => ({ harness: r.harness, model: r.model }))
-        .sort(compareContributorOrdinal);
-      v3Contributors = { review: sortedV3Rev };
+    // Reject duplicate/conflicting identity supplied through both record-review and commit --reviewed-by (Decision C4)
+    const combinedReviews = normalizeV3ContributorsRole(
+      [...recordedReviews, ...v3UnboundReviewers],
+      "review",
+      parseReviewerSpec,
+    );
+    const contribObj = {};
+    if (v3Planned.length > 0) contribObj.planning = v3Planned;
+    if (v3Implemented.length > 0) contribObj.implementation = v3Implemented;
+    if (combinedReviews.length > 0) contribObj.review = combinedReviews;
+    if (Object.keys(contribObj).length > 0) {
+      v3Contributors = contribObj;
     }
     const v3Ui = state.ui
       ? {
@@ -3490,7 +3699,7 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
       ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
       overlay: state.overlay || [],
       parent_oid: parentOid,
-      ...(reviewers.length > 0 ? { reviewers } : {}),
+      ...(legacyReviewers.length > 0 ? { reviewers: legacyReviewers } : {}),
       schema_version: schemaVersion,
       scope,
       tree_oid: liveTree,
@@ -3510,6 +3719,7 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
     };
   }
 
+  const reviewers = legacyReviewers;
   const evidenceId = computeEvidenceId(canonicalPayload);
 
   const header = scope ? `${type}(${scope}): ${title}` : `${type}: ${title}`;
@@ -3555,8 +3765,14 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
 
   msgLines.push("");
   if (schemaVersion === 3) {
+    for (const p of v3Contributors?.planning || []) {
+      msgLines.push(formatContributorTrailer("planning", p));
+    }
+    for (const impl of v3Contributors?.implementation || []) {
+      msgLines.push(formatContributorTrailer("implementation", impl));
+    }
     for (const r of v3Contributors?.review || []) {
-      msgLines.push(formatReviewerTrailer(r));
+      msgLines.push(formatContributorTrailer("review", r));
     }
     for (const q of sourceQuotes) {
       msgLines.push(formatCodeQuoteTrailer(q));
@@ -3613,7 +3829,7 @@ async function cmdVerify(argv) {
   const { flags, multi } = parseFlags(argv, "verify");
   const repoCtx = resolveRepoContext();
   const runBundle = loadRunState(repoCtx.gitDir, flags["run-id"]);
-  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi["reviewed-by"]);
+  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi);
   process.stdout.write(
     `VERIFY_OK evidence_id=${plan.evidenceId} tree=${plan.liveTree}\n---\n${plan.commitMessage}`,
   );
@@ -3637,7 +3853,7 @@ async function cmdCommit(argv) {
   const { flags, multi } = parseFlags(argv, "commit");
   const repoCtx = resolveRepoContext();
   const runBundle = loadRunState(repoCtx.gitDir, flags["run-id"]);
-  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi["reviewed-by"]);
+  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi);
 
   const msgFile = path.join(runBundle.runDir, "COMMIT_EDITMSG");
   writeFileAtomic(msgFile, Buffer.from(plan.commitMessage, "utf8"));
@@ -3735,8 +3951,41 @@ async function cmdInspect(argv) {
     printHelp();
     return;
   }
+  if (argv.includes("--run")) {
+    let runId = null;
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--run") continue;
+      if (a === "--run-id") {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+          throw new Error("Missing value for --run-id.");
+        }
+        runId = argv[++i];
+      } else if (a.startsWith("--run-id=")) {
+        runId = a.slice("--run-id=".length);
+      } else {
+        throw new Error(
+          `Unexpected argument "${a}" with \`inspect --run\`. Usage: node proof_commit.mjs inspect --run [--run-id <id>]`,
+        );
+      }
+    }
+    const { gitDir } = resolveRepoContext();
+    const { state } = loadRunState(gitDir, runId);
+    const out = {
+      case_name: state.case_name || "",
+      parent_oid: state.parent_oid ?? null,
+      recorded_reviews: state.recorded_reviews || [],
+      run_id: state.run_id,
+      source_quotes_count: (state.source_quotes || []).length,
+      staged_files: state.staged_files || [],
+      tree_oid: state.tree_oid,
+      verification_mode: state.verification_mode,
+    };
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    return;
+  }
   if (argv.length > 1 || (argv[0] && argv[0].startsWith("-"))) {
-    throw new Error("Usage: node proof_commit.mjs inspect [<commit-oid>]");
+    throw new Error("Usage: node proof_commit.mjs inspect [<commit-oid> | --run [--run-id <id>]]");
   }
   const targetRef = argv[0] || "HEAD";
   const { repoRoot, commonDir } = resolveRepoContext();
@@ -3774,6 +4023,7 @@ async function main() {
   else if (sub === "init") await cmdInit(rest);
   else if (sub === "record") await cmdRecord(rest);
   else if (sub === "quote-code") await cmdQuoteCode(rest);
+  else if (sub === "record-review") await cmdRecordReview(rest);
   else if (sub === "attach-ui") await cmdAttachUi(rest);
   else if (sub === "verify") await cmdVerify(rest);
   else if (sub === "commit") await cmdCommit(rest);
