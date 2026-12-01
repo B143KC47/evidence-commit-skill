@@ -35,6 +35,11 @@ import {
   validateQuoteNote,
 } from "./lib/code_quotes.mjs";
 import {
+  isMp4Signature,
+  MAX_MP4_BYTES,
+  validateMp4Structure,
+} from "./lib/media_mp4.mjs";
+import {
   ALLOWED_REVIEW_CONTEXTS,
   assertSameModelReviewSeparation,
   contributorIdentityKey,
@@ -53,11 +58,13 @@ export {
   decodeCodeQuotePath,
   encodeCodeQuotePath,
   formatCodeQuoteTrailer,
+  MAX_MP4_BYTES,
   parseCodeQuoteTrailer,
   parseJsonRejectDuplicateKeys,
   parseLineRange,
   sha256Hex,
   splitSourceLinesExact,
+  validateMp4Structure,
   validateQuoteNote,
   validateV3Payload,
 };
@@ -112,7 +119,7 @@ const RESERVED_TRAILER_INLINE_RE =
 const RESERVED_SUMMARY_KEYWORD_RE =
   /(?:Evidence-?ID|Evidence-?Schema|Code-?Quote|UI-?Evidence|UI-?Impact|AI-?Planned-?By|AI-?Implemented-?By|AI-?Reviewed-?By|Verification\s+Evidence)/i;
 const EVIDENCE_ID_RE = /^sha256:[0-9a-f]{64}$/;
-const ALLOWED_UI_EXTS = new Set(["png", "jpg", "webp"]);
+const ALLOWED_UI_EXTS = new Set(["png", "jpg", "webp", "mp4"]);
 const MAX_REVIEWERS = 16;
 const TRUSTED_HOSTED_ASSET_URL_RE =
   /^https:\/\/(?:github\.com\/user-attachments\/assets\/[0-9A-Za-z._-]+|(?:private-)?user-images\.githubusercontent\.com\/[0-9]+\/[0-9A-Za-z._-]+)$/;
@@ -766,6 +773,31 @@ export function parseImageDimensions(buf) {
     }
   }
   throw new Error("Unsupported or corrupted image file (expected valid, decodable PNG, JPEG, or WebP).");
+}
+
+export function validateVisualMedia(buf, filePathHint = "") {
+  const lowerExt = filePathHint ? path.extname(filePathHint).toLowerCase() : "";
+  if (isMp4Signature(buf)) {
+    if (lowerExt && lowerExt !== ".mp4") {
+      throw new Error(
+        `MP4 media bytes do not match file extension "${lowerExt}" (expected ".mp4").`,
+      );
+    }
+    const info = validateMp4Structure(buf);
+    return { ...info, ext: "mp4" };
+  }
+  if (lowerExt === ".mp4") {
+    throw new Error("File has .mp4 extension but bytes are not a valid MP4 (`ftyp`) container.");
+  }
+  const img = parseImageDimensions(buf);
+  return {
+    ext: img.format === "jpeg" ? "jpg" : img.format,
+    format: img.format,
+    height: img.height,
+    kind: "image",
+    size_bytes: buf.length,
+    width: img.width,
+  };
 }
 
 function materializeTreeToDir(repoRoot, treeish, destDir, label) {
@@ -1468,6 +1500,8 @@ function parseExistingHostedUiUrls(existingBody, effectiveHost = "github.com") {
   if (!parsed) return map;
   const nonFencedInner = stripFencedCodeBlocks(parsed.inner);
   const seenSlots = new Set();
+
+  // 1. Image slots: ![evc-<sha8>-<before|after>-<sha12>](<url>)
   const anySlotRe = /!\[(evc-[0-9a-f]{8}-(?:before|after)-[0-9a-f]{12})\]\(([^)\s]+)\)/g;
   for (const m of nonFencedInner.matchAll(anySlotRe)) {
     const [, altTag, candidateUrl] = m;
@@ -1481,6 +1515,66 @@ function parseExistingHostedUiUrls(existingBody, effectiveHost = "github.com") {
       map.set(altTag, candidateUrl);
     }
   }
+
+  // 2. Video comment slots: <!-- evc:media:<full-oid>:<before|after>:begin --> ... <!-- evc:media:<full-oid>:<before|after>:end -->
+  const markerRe = /<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->/g;
+  const markers = [...nonFencedInner.matchAll(markerRe)];
+  let openSlot = null;
+  for (const m of markers) {
+    const slotKey = `evc:media:${m[1]}:${m[2]}`;
+    const edge = m[3];
+    if (edge === "begin") {
+      if (openSlot !== null) {
+        throw new Error(
+          `Corrupted PR report block: nested or unclosed video media slot "${openSlot.slotKey}".`,
+        );
+      }
+      if (seenSlots.has(slotKey)) {
+        throw new Error(
+          `Corrupted or spoofed PR report block: duplicate video media slot "${slotKey}" detected.`,
+        );
+      }
+      seenSlots.add(slotKey);
+      openSlot = { contentStart: m.index + m[0].length, slotKey };
+    } else {
+      if (!openSlot || openSlot.slotKey !== slotKey) {
+        throw new Error(
+          `Corrupted PR report block: mismatched video media slot end marker "${slotKey}".`,
+        );
+      }
+      const slotBody = nonFencedInner.slice(openSlot.contentStart, m.index);
+      const urls = [...slotBody.matchAll(/https:\/\/[^\s<>()]+/g)].map((u) => u[0]);
+      if (urls.length > 1) {
+        throw new Error(
+          `Corrupted or spoofed PR report block: extra URL inside video media slot "${slotKey}".`,
+        );
+      }
+      if (urls.length === 1) {
+        const candidateUrl = urls[0];
+        const onOwnLine = slotBody
+          .split(/\r?\n/)
+          .some((line) => line.trim() === candidateUrl);
+        if (!onOwnLine) {
+          throw new Error(
+            `Corrupted PR report block: hosted video URL in "${slotKey}" must occupy its own standalone line.`,
+          );
+        }
+        if (!isTrustedHostedAssetUrl(candidateUrl, effectiveHost)) {
+          throw new Error(
+            `Corrupted or spoofed PR report block: untrusted hosted video URL inside "${slotKey}".`,
+          );
+        }
+        map.set(slotKey, candidateUrl);
+      }
+      openSlot = null;
+    }
+  }
+  if (openSlot !== null) {
+    throw new Error(
+      `Corrupted PR report block: unclosed video media slot "${openSlot.slotKey}".`,
+    );
+  }
+
   return map;
 }
 
@@ -1501,11 +1595,12 @@ function resolveAssetFetchFn(explicitFetchFn) {
         return { headers: new Map(), status: 404 };
       }
       const bytes = fs.readFileSync(entry);
+      const ctype = entry.toLowerCase().endsWith(".mp4") ? "video/mp4" : "image/png";
       return {
         arrayBuffer: async () => bytes,
         headers: new Map([
           ["content-length", String(bytes.length)],
-          ["content-type", "image/png"],
+          ["content-type", ctype],
         ]),
         status: 200,
       };
@@ -1517,13 +1612,22 @@ function resolveAssetFetchFn(explicitFetchFn) {
 export async function verifyHostedAssetBytes(
   assetUrl,
   expectedSha256,
-  { fetchFn = null, allowPrivateUnverifiedAssets = false, effectiveHost = "github.com" } = {},
+  {
+    fetchFn = null,
+    allowPrivateUnverifiedAssets = false,
+    effectiveHost = "github.com",
+    mediaKind = "image",
+    expectedByteLength = null,
+  } = {},
 ) {
   const activeFetch = resolveAssetFetchFn(fetchFn);
   const urlStr = String(assetUrl || "");
+  const mediaLabel = mediaKind === "video" ? "video" : "screenshot";
   if (!isTrustedHostedAssetUrl(urlStr, effectiveHost)) {
-    throw new Error("Untrusted hosted screenshot URL format.");
+    throw new Error(`Untrusted hosted ${mediaLabel} URL format.`);
   }
+  const acceptHeader =
+    mediaKind === "video" ? "video/mp4, application/octet-stream, */*" : "image/*";
   let currentUrl = urlStr;
   let res = null;
   for (let hop = 0; ; hop++) {
@@ -1531,27 +1635,27 @@ export async function verifyHostedAssetBytes(
     try {
       parsedUrl = new URL(currentUrl);
     } catch {
-      throw new Error("Malformed hosted screenshot URL during verification.");
+      throw new Error(`Malformed hosted ${mediaLabel} URL during verification.`);
     }
     const hostOk =
       ALLOWED_ASSET_FETCH_HOST_RE.test(parsedUrl.hostname) ||
       (effectiveHost && parsedUrl.hostname.toLowerCase() === effectiveHost.toLowerCase());
     if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || !hostOk) {
       throw new Error(
-        `Refusing to fetch screenshot from untrusted host "${parsedUrl.hostname}".`,
+        `Refusing to fetch ${mediaLabel} from untrusted host "${parsedUrl.hostname}".`,
       );
     }
     res = await activeFetch(currentUrl, {
-      headers: { Accept: "image/*" },
+      headers: { Accept: acceptHeader },
       redirect: "manual",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(20000),
     });
     if (res.status >= 300 && res.status < 400) {
       if (hop >= 5) {
-        throw new Error("Hosted screenshot verification exceeded maximum redirect hops.");
+        throw new Error(`Hosted ${mediaLabel} verification exceeded maximum redirect hops.`);
       }
       const loc = res.headers?.get?.("location");
-      if (!loc) throw new Error("Hosted screenshot redirect missing Location header.");
+      if (!loc) throw new Error(`Hosted ${mediaLabel} redirect missing Location header.`);
       currentUrl = new URL(loc, currentUrl).toString();
       continue;
     }
@@ -1565,15 +1669,20 @@ export async function verifyHostedAssetBytes(
   ) {
     return { verifiedBytes: false };
   }
-  if (isCookieGatedHtml || res.status !== 200) {
+  if (res.status === 206) {
     throw new Error(
-      `Failed to fetch hosted screenshot for SHA-256 verification (${isCookieGatedHtml ? "received HTML login gate" : `HTTP ${res.status}`}); pass --allow-private-unverified-assets if publishing to a private repository with cookie-gated attachments.`,
+      `Refusing HTTP 206 Partial Content as complete-file byte verification for hosted ${mediaLabel}.`,
     );
   }
-  const maxBytes = 64 * 1024 * 1024;
+  if (isCookieGatedHtml || res.status !== 200) {
+    throw new Error(
+      `Failed to fetch hosted ${mediaLabel} for SHA-256 verification (${isCookieGatedHtml ? "received HTML login gate" : `HTTP ${res.status}`}); pass --allow-private-unverified-assets if publishing to a private repository with cookie-gated attachments.`,
+    );
+  }
+  const maxBytes = mediaKind === "video" ? MAX_MP4_BYTES : 64 * 1024 * 1024;
   const declaredLen = Number(res.headers?.get?.("content-length") || 0);
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+    throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
   }
   let buf;
   if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
@@ -1583,7 +1692,7 @@ export async function verifyHostedAssetBytes(
       const b = Buffer.from(chunk);
       total += b.length;
       if (total > maxBytes) {
-        throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+        throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
       }
       chunks.push(b);
     }
@@ -1592,16 +1701,21 @@ export async function verifyHostedAssetBytes(
     const ab = await res.arrayBuffer();
     buf = Buffer.from(ab);
     if (buf.length > maxBytes) {
-      throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+      throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
     }
+  }
+  if (expectedByteLength !== null && buf.length !== expectedByteLength) {
+    throw new Error(
+      `Hosted ${mediaLabel} byte length mismatch (expected ${expectedByteLength}, got ${buf.length}).`,
+    );
   }
   const actualSha = sha256Hex(buf);
   if (actualSha !== expectedSha256) {
     throw new Error(
-      `Hosted screenshot SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)}).`,
+      `Hosted ${mediaLabel} SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)}).`,
     );
   }
-  return { verifiedBytes: true };
+  return { byteLength: buf.length, verifiedBytes: true };
 }
 
 function loadTrustedUploadReceipts(commonDir, effectiveHost = "github.com") {
@@ -2044,22 +2158,25 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
     for (const kind of ["before", "after"]) {
       const meta = ud[kind];
       if (!meta) continue;
-      if (manifest.schema_version >= 3 && cu[kind]?.kind === "video") {
-        throw new Error(
-          `Unsupported media verification capability: video media on ${oid.slice(0, 12)} requires Phase 3 MP4 verifier.`,
-        );
-      }
       if (!ALLOWED_UI_EXTS.has(meta.ext)) {
-        throw new Error(`Invalid stored UI screenshot extension "${meta.ext}" on ${oid.slice(0, 12)}.`);
+        throw new Error(`Invalid stored UI media extension "${meta.ext}" on ${oid.slice(0, 12)}.`);
       }
-      const imgPath = path.join(bundleDir, "ui", `${kind}.${meta.ext}`);
-      if (!fs.existsSync(imgPath)) {
-        throw new Error(`Missing stored UI screenshot ui/${kind}.${meta.ext} on ${oid.slice(0, 12)}.`);
+      const mediaPath = path.join(bundleDir, "ui", `${kind}.${meta.ext}`);
+      if (!fs.existsSync(mediaPath)) {
+        throw new Error(`Missing stored UI media ui/${kind}.${meta.ext} on ${oid.slice(0, 12)}.`);
       }
-      const bytes = fs.readFileSync(imgPath);
-      parseImageDimensions(bytes);
+      const bytes = fs.readFileSync(mediaPath);
+      const isVideo = manifest.schema_version >= 3 && cu[kind]?.kind === "video";
+      if (isVideo) {
+        if (meta.ext !== "mp4") {
+          throw new Error(`Stored v3 video ${kind} must use .mp4 extension on ${oid.slice(0, 12)}.`);
+        }
+        validateMp4Structure(bytes);
+      } else {
+        parseImageDimensions(bytes);
+      }
       if (sha256Hex(bytes) !== meta.sha256) {
-        throw new Error(`Stored UI ${kind} screenshot digest mismatch on ${oid.slice(0, 12)}.`);
+        throw new Error(`Stored UI ${kind} media digest mismatch on ${oid.slice(0, 12)}.`);
       }
       if (manifest.schema_version >= 3 && bytes.length !== cu[kind]?.size_bytes) {
         throw new Error(`Stored UI ${kind} byte length mismatch on ${oid.slice(0, 12)}.`);
@@ -2069,9 +2186,32 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
 }
 
 function normalizeHostedUrlsForComparison(reportInner, expectedAltTags = []) {
+  let activeVideoSlot = null;
+  const expectedVideoSet = new Set(expectedAltTags.filter((t) => t.startsWith("evc:media:")));
+  const expectedImgTags = expectedAltTags.filter((t) => !t.startsWith("evc:media:"));
   return mapOutsideCodeFences(reportInner, (line) => {
+    const trimmed = line.trim();
+    const m = /^<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->$/.exec(trimmed);
+    if (m) {
+      const slotKey = `evc:media:${m[1]}:${m[2]}`;
+      if (m[3] === "begin" && expectedVideoSet.has(slotKey)) {
+        activeVideoSlot = slotKey;
+      } else if (m[3] === "end" && activeVideoSlot === slotKey) {
+        activeVideoSlot = null;
+      }
+      return line;
+    }
+    if (activeVideoSlot) {
+      if (
+        /^!\[recording\]\(\.\/evc-[0-9a-f]{8}-(?:before|after)-[0-9a-f]{12}\.mp4\)$/.test(trimmed) ||
+        /^https:\/\/[^\s<>()]+$/.test(trimmed)
+      ) {
+        return `<HOSTED_VIDEO_ASSET:${activeVideoSlot}>`;
+      }
+      return line;
+    }
     let out = line;
-    for (const altTag of expectedAltTags) {
+    for (const altTag of expectedImgTags) {
       const escaped = altTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const slotRe = new RegExp(`!\\[(${escaped})\\]\\((?:https:\\/\\/[^)\\s]+|\\.\\/[^)\\s]+)\\)`, "g");
       out = out.replace(slotRe, "![$1](<HOSTED_ASSET>)");
@@ -2504,6 +2644,9 @@ async function cmdPublishPr(argv) {
     const pendingAttachments = [];
     const expectedUiAltTags = [];
     const expectedUiDigests = new Map();
+    const expectedUiMediaKinds = new Map();
+    const expectedUiMediaSizes = new Map();
+    const videoSlotLocalFiles = new Map();
     const sectionLines = [
       "## Verification Evidence (`evidence-commit`)",
       "",
@@ -2633,35 +2776,100 @@ async function cmdPublishPr(argv) {
 
       if (manifest.ui_details) {
         const ui = manifest.ui_details;
-        const resolveSlotRef = (kind, metaObj) => {
-          if (!metaObj) return "_N/A (new surface)_";
-          const altTag = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}`;
-          expectedUiAltTags.push(altTag);
-          expectedUiDigests.set(altTag, metaObj.sha256);
-          if (existingHosted.has(altTag)) {
-            return `![${altTag}](${existingHosted.get(altTag)})`;
-          }
-          const srcImg = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
-          const bytes = fs.readFileSync(srcImg);
-          const fileName = `${altTag}.${metaObj.ext}`;
-          fs.writeFileSync(path.join(stageDir, fileName), bytes);
-          pendingAttachments.push({ altTag, fileName });
-          return `![${altTag}](./${fileName})`;
-        };
+        const isVideoUi =
+          (manifest.schema_version >= 3 && manifest.ui?.after?.kind === "video") ||
+          ui.after?.kind === "video";
 
-        const beforeCell = resolveSlotRef("before", ui.before);
-        const afterCell = resolveSlotRef("after", ui.after);
-        sectionLines.push(
-          "",
-          `**Visual Verification** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
-          "",
-          "| Before | After |",
-          "| :---: | :---: |",
-          `| ${beforeCell} | ${afterCell} |`,
-        );
-        if (manifest.ui?.notes) {
-          const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
-          sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+        if (isVideoUi) {
+          const resolveVideoSlot = (kind, metaObj) => {
+            const label = kind === "before" ? "Before" : "After";
+            if (!metaObj) {
+              return ["", `#### ${label}`, "", "_N/A (new surface)_"];
+            }
+            const slotKey = `evc:media:${oid}:${kind}`;
+            const fileName = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}.${metaObj.ext}`;
+            expectedUiAltTags.push(slotKey);
+            expectedUiDigests.set(slotKey, metaObj.sha256);
+            expectedUiMediaKinds.set(slotKey, "video");
+            const srcVideo = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
+            const bytes = fs.readFileSync(srcVideo);
+            expectedUiMediaSizes.set(slotKey, bytes.length);
+            videoSlotLocalFiles.set(slotKey, fileName);
+
+            let mediaLine;
+            if (existingHosted.has(slotKey)) {
+              mediaLine = existingHosted.get(slotKey);
+            } else {
+              fs.writeFileSync(path.join(stageDir, fileName), bytes);
+              pendingAttachments.push({ altTag: slotKey, fileName });
+              mediaLine = `![recording](./${fileName})`;
+            }
+            return [
+              "",
+              `<!-- evc:media:${oid}:${kind}:begin -->`,
+              `#### ${label}`,
+              "",
+              mediaLine,
+              "",
+              `<!-- evc:media:${oid}:${kind}:end -->`,
+            ];
+          };
+
+          sectionLines.push(
+            "",
+            `**Visual Verification — MP4 Video** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
+            ...resolveVideoSlot("before", ui.before),
+            ...resolveVideoSlot("after", ui.after),
+          );
+          if (ui.before && ui.after && ui.before.sha256 === ui.after.sha256) {
+            sectionLines.push(
+              "",
+              `- **Notice:** Before and After video bytes are identical (\`sha256:${ui.after.sha256.slice(0, 12)}\`).`,
+            );
+          }
+          if (manifest.ui?.notes) {
+            const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
+            sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+          }
+        } else {
+          const resolveSlotRef = (kind, metaObj) => {
+            if (!metaObj) return "_N/A (new surface)_";
+            const altTag = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}`;
+            expectedUiAltTags.push(altTag);
+            expectedUiDigests.set(altTag, metaObj.sha256);
+            expectedUiMediaKinds.set(altTag, "image");
+            const srcImg = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
+            const bytes = fs.readFileSync(srcImg);
+            expectedUiMediaSizes.set(altTag, bytes.length);
+            if (existingHosted.has(altTag)) {
+              return `![${altTag}](${existingHosted.get(altTag)})`;
+            }
+            const fileName = `${altTag}.${metaObj.ext}`;
+            fs.writeFileSync(path.join(stageDir, fileName), bytes);
+            pendingAttachments.push({ altTag, fileName });
+            return `![${altTag}](./${fileName})`;
+          };
+
+          const beforeCell = resolveSlotRef("before", ui.before);
+          const afterCell = resolveSlotRef("after", ui.after);
+          sectionLines.push(
+            "",
+            `**Visual Verification** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
+            "",
+            "| Before | After |",
+            "| :---: | :---: |",
+            `| ${beforeCell} | ${afterCell} |`,
+          );
+          if (ui.before && ui.after && ui.before.sha256 === ui.after.sha256) {
+            sectionLines.push(
+              "",
+              `- **Notice:** Before and After screenshot bytes are identical (\`sha256:${ui.after.sha256.slice(0, 12)}\`).`,
+            );
+          }
+          if (manifest.ui?.notes) {
+            const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
+            sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+          }
         }
       }
     }
@@ -2684,9 +2892,34 @@ async function cmdPublishPr(argv) {
         : defaultGeneratedSummary;
 
     const applyTrustedUrlsToInner = (bodyUrlsMap) => {
+      let activeVideoSlot = null;
       return mapOutsideCodeFences(expectedReportInner, (line) => {
+        const trimmed = line.trim();
+        const vm = /^<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->$/.exec(
+          trimmed,
+        );
+        if (vm) {
+          const slotKey = `evc:media:${vm[1]}:${vm[2]}`;
+          if (vm[3] === "begin") activeVideoSlot = slotKey;
+          else if (vm[3] === "end" && activeVideoSlot === slotKey) activeVideoSlot = null;
+          return line;
+        }
+        if (activeVideoSlot) {
+          const hosted = bodyUrlsMap.get(activeVideoSlot);
+          const localFile = videoSlotLocalFiles.get(activeVideoSlot);
+          if (
+            hosted &&
+            localFile &&
+            trustedReceipts.get(receiptSlotKey(effectiveHost, repoSlug, activeVideoSlot)) === hosted &&
+            trimmed === `![recording](./${localFile})`
+          ) {
+            return hosted;
+          }
+          return line;
+        }
         let out = line;
         for (const [altTag, url] of bodyUrlsMap.entries()) {
+          if (altTag.startsWith("evc:media:")) continue;
           if (trustedReceipts.get(receiptSlotKey(effectiveHost, repoSlug, altTag)) === url) {
             out = out.replaceAll(`![${altTag}](./${altTag}.png)`, `![${altTag}](${url})`);
             out = out.replaceAll(`![${altTag}](./${altTag}.jpg)`, `![${altTag}](${url})`);
@@ -2818,6 +3051,8 @@ async function cmdPublishPr(argv) {
             await verifyHostedAssetBytes(afterUrl, expectedUiDigests.get(item.altTag), {
               allowPrivateUnverifiedAssets: Boolean(flags["allow-private-unverified-assets"]),
               effectiveHost,
+              expectedByteLength: expectedUiMediaSizes.get(item.altTag) ?? null,
+              mediaKind: expectedUiMediaKinds.get(item.altTag) || "image",
             });
             trustedReceipts.set(receiptSlotKey(effectiveHost, repoSlug, item.altTag), afterUrl);
             recordedAny = true;
@@ -2845,12 +3080,13 @@ async function cmdPublishPr(argv) {
       );
     }
 
+    const strippedRemoteInner = stripFencedCodeBlocks(remoteBlock.inner);
     const residualLocal = [
-      ...stripFencedCodeBlocks(remoteBlock.inner).matchAll(/!\[evc-[^\]]+\]\(\.\/[^)]+\)/g),
+      ...strippedRemoteInner.matchAll(/!\[(?:evc-[^\]]+|recording)\]\(\.\/evc-[^)]+\)/g),
     ].map((m) => m[0]);
     if (residualLocal.length > 0) {
       throw new Error(
-        `PARTIAL_PUBLISH_INCOMPLETE: PR ${remotePr.url} exists, but ${residualLocal.length} image attachment(s) remain un-hosted (${residualLocal.join(", ")}). Re-run \`publish-pr\` to recover.`,
+        `PARTIAL_PUBLISH_INCOMPLETE: PR ${remotePr.url} exists, but ${residualLocal.length} media attachment(s) remain un-hosted (${residualLocal.join(", ")}). Re-run \`publish-pr\` to recover.`,
       );
     }
 
@@ -2870,6 +3106,8 @@ async function cmdPublishPr(argv) {
       await verifyHostedAssetBytes(remoteUrl, expectedUiDigests.get(altTag), {
         allowPrivateUnverifiedAssets: Boolean(flags["allow-private-unverified-assets"]),
         effectiveHost,
+        expectedByteLength: expectedUiMediaSizes.get(altTag) ?? null,
+        mediaKind: expectedUiMediaKinds.get(altTag) || "image",
       });
     }
 
@@ -3182,23 +3420,29 @@ async function cmdAttachUi(argv) {
   const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
   const uiDir = path.join(runDir, "ui");
 
-  const afterBytes = fs.readFileSync(path.resolve(flags.after));
-  const afterInfo = parseImageDimensions(afterBytes);
+  const afterPathResolved = path.resolve(flags.after);
+  const afterBytes = fs.readFileSync(afterPathResolved);
+  const afterInfo = validateVisualMedia(afterBytes, afterPathResolved);
   const afterHash = sha256Hex(afterBytes);
-  const afterExt = afterInfo.format === "jpeg" ? "jpg" : afterInfo.format;
+  const afterExt = afterInfo.ext;
 
   let beforeBytes = null;
   let beforeEntry = null;
   if (flags.before) {
-    beforeBytes = fs.readFileSync(path.resolve(flags.before));
-    const beforeInfo = parseImageDimensions(beforeBytes);
+    const beforePathResolved = path.resolve(flags.before);
+    beforeBytes = fs.readFileSync(beforePathResolved);
+    const beforeInfo = validateVisualMedia(beforeBytes, beforePathResolved);
+    if (beforeInfo.kind !== afterInfo.kind) {
+      throw new Error(
+        `Mixed image/video UI pairs are disallowed (before=${beforeInfo.kind}, after=${afterInfo.kind}); attach matching images or matching MP4 videos.`,
+      );
+    }
     const beforeHash = sha256Hex(beforeBytes);
-    const beforeExt = beforeInfo.format === "jpeg" ? "jpg" : beforeInfo.format;
     beforeEntry = {
-      ext: beforeExt,
+      ext: beforeInfo.ext,
       format: beforeInfo.format,
       height: beforeInfo.height,
-      kind: "image",
+      kind: beforeInfo.kind,
       sha256: beforeHash,
       size_bytes: beforeBytes.length,
       width: beforeInfo.width,
@@ -3211,10 +3455,17 @@ async function cmdAttachUi(argv) {
     const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
     if (!beforeEntry && freshState.parent_oid && !flags["new-surface-reason"]) {
       throw new Error(
-        "Existing repository commits with UI evidence require `--before <imgPath>` unless `--new-surface-reason` explains why no prior surface existed.",
+        "Existing repository commits with UI evidence require `--before <mediaPath>` unless `--new-surface-reason` explains why no prior surface existed.",
       );
     }
     fs.mkdirSync(uiDir, { recursive: true });
+    // Remove stale prior media files of different extensions before writing new slot bytes
+    for (const staleExt of ALLOWED_UI_EXTS) {
+      if (staleExt !== afterExt) fs.rmSync(path.join(uiDir, `after.${staleExt}`), { force: true });
+      if (!beforeEntry || staleExt !== beforeEntry.ext) {
+        fs.rmSync(path.join(uiDir, `before.${staleExt}`), { force: true });
+      }
+    }
     writeFileAtomic(path.join(uiDir, `after.${afterExt}`), afterBytes);
     if (beforeBytes && beforeEntry) {
       writeFileAtomic(path.join(uiDir, `before.${beforeEntry.ext}`), beforeBytes);
@@ -3224,7 +3475,7 @@ async function cmdAttachUi(argv) {
         ext: afterExt,
         format: afterInfo.format,
         height: afterInfo.height,
-        kind: "image",
+        kind: afterInfo.kind,
         sha256: afterHash,
         size_bytes: afterBytes.length,
         width: afterInfo.width,
@@ -3239,7 +3490,7 @@ async function cmdAttachUi(argv) {
     saveRunState(statePath, freshState);
   });
   process.stdout.write(
-    `ATTACH_UI_OK route=${savedRoute} viewport=${savedViewport} after_sha256=${afterHash.slice(0, 12)}\n`,
+    `ATTACH_UI_OK kind=${afterInfo.kind} format=${afterInfo.format} route=${savedRoute} viewport=${savedViewport} after_sha256=${afterHash.slice(0, 12)}\n`,
   );
 }
 
