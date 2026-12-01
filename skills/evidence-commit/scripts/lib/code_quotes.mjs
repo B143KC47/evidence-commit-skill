@@ -242,7 +242,12 @@ export function splitSourceLinesExact(buf) {
   return lines;
 }
 
-export function decodeSourceQuoteDisplay(rawSlice, contextLabel, scanPrivacyFn) {
+export function decodeSourceQuoteDisplay(
+  rawSlice,
+  contextLabel,
+  scanPrivacyFn,
+  { allowLeadingBom = false } = {},
+) {
   if (rawSlice.includes(0)) {
     throw new Error(`${contextLabel} contains NUL byte (binary file rejected).`);
   }
@@ -259,8 +264,8 @@ export function decodeSourceQuoteDisplay(rawSlice, contextLabel, scanPrivacyFn) 
       throw new Error(`${contextLabel} contains bare CR character and cannot be rendered safely.`);
     }
   }
-  // Strip single leading UTF-8 BOM for display only? Keep display safe while checking controls.
-  const withoutBomForCtrl = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  // Strip single leading UTF-8 BOM only when quoting from byte 0 of the file (Low #3)
+  const withoutBomForCtrl = allowLeadingBom && text.startsWith("\uFEFF") ? text.slice(1) : text;
   if (FORBIDDEN_CODE_DISPLAY_CTRL_RE.test(withoutBomForCtrl)) {
     throw new Error(
       `${contextLabel} contains forbidden C0/C1 control or Unicode bidi-override characters.`,
@@ -394,6 +399,7 @@ export function extractFrozenBlobQuote({
     slice,
     `code_quote(${ref}:${relPath}#L${startLine}-L${endLine})`,
     scanPrivacyFn,
+    { allowLeadingBom: startByte === 0 },
   );
   const digest = sha256Hex(slice);
 

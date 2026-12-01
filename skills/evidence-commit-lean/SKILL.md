@@ -20,7 +20,7 @@ Never treat plain `lake build` or `lake check` exit code `0` as proof that the i
 
 ## Usage With `evidence-commit`
 ```bash
-# Authoritative Linux / CI run (captured verbatim via proof_commit.mjs record)
+# Authoritative Linux / protected-CI run (trusted closure must live outside candidate control)
 node <core-skill-dir>/scripts/proof_commit.mjs record --phase after -- \
   node <lean-skill-dir>/scripts/verify_lean.mjs check \
     --config /trusted/comparator.json \
@@ -28,6 +28,7 @@ node <core-skill-dir>/scripts/proof_commit.mjs record --phase after -- \
     --challenge-commit <approved-base-commit-oid> \
     --trusted-toolchain /trusted/lean-toolchain \
     --trusted-manifest /trusted/lake-manifest.json \
+    --trusted-lakefile /trusted/lakefile.toml \
     --proof-scope mathematical_model \
     --paranoid \
     --mode authoritative
@@ -39,5 +40,7 @@ node <lean-skill-dir>/scripts/verify_lean.mjs check \
   --mode diagnostic \
   --allow-inadvisable-no-sandbox
 ```
+
+> **Trust boundary note:** Running `--mode authoritative` locally only carries merge-gate authority when the `/trusted/*` files and workflow are isolated from the candidate agent. For real merge gating, use [templates/lean-verify.yml](./templates/lean-verify.yml) protected by GitHub Rulesets (Required Workflows) or `CODEOWNERS` review on `.github/workflows/**`.
 
 For full trust-closure rules, specification-substitution defenses, `proof_scope` semantics (`mathematical_model` | `lean_definition` | `implementation_refinement`), and protected CI hardening, read [formal-proof-contract.md](./references/formal-proof-contract.md).

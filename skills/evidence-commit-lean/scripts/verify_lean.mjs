@@ -293,6 +293,7 @@ function parseCliArgs(argv) {
     "project-dir",
     "proof-scope",
     "timeout-ms",
+    "trusted-lakefile",
     "trusted-manifest",
     "trusted-toolchain",
   ]);
@@ -347,6 +348,7 @@ Options:
   --challenge-commit <oid>          Approved challenge Git commit OID (REQUIRED in authoritative mode)
   --trusted-toolchain <path>        Trusted lean-toolchain file for byte-equality check (REQUIRED in authoritative mode)
   --trusted-manifest <path>         Trusted lake-manifest.json file for byte-equality check (REQUIRED in authoritative mode)
+  --trusted-lakefile <path>         Trusted lakefile.toml or lakefile.lean for byte-equality check (REQUIRED in authoritative mode)
   --mode <authoritative|diagnostic> Verification tier (default: authoritative)
   --paranoid                        Enable bundled multi-kernel checkers (--paranoid)
   --allow-inadvisable-no-sandbox    Diagnostic-only explicit opt-in when Bubblewrap is unavailable
@@ -603,6 +605,11 @@ export function runLeanCheck(
         "`--mode authoritative` requires `--trusted-manifest <path>` to prevent candidate dependency substitution.",
       );
     }
+    if (!flags["trusted-lakefile"]) {
+      throw new Error(
+        "`--mode authoritative` requires `--trusted-lakefile <path>` to prevent candidate lakefile code execution or build-config substitution.",
+      );
+    }
   }
   if (!flags.config) {
     throw new Error("`--config <trusted-comparator.json>` is required.");
@@ -657,6 +664,58 @@ export function runLeanCheck(
     }
   }
 
+  const lakeTomlPath = path.join(projectDir, "lakefile.toml");
+  const lakeLeanPath = path.join(projectDir, "lakefile.lean");
+  const hasLakeToml = fs.existsSync(lakeTomlPath);
+  const hasLakeLean = fs.existsSync(lakeLeanPath);
+  let lakefileSha = null;
+  if (mode === "authoritative") {
+    if (fs.existsSync(path.join(projectDir, ".lake"))) {
+      throw new Error(
+        "TRUST_CLOSURE_MISMATCH: candidate contains pre-existing `.lake/` directory; authoritative mode requires a clean build directory.",
+      );
+    }
+    if (hasLakeToml && hasLakeLean) {
+      throw new Error(
+        "TRUST_CLOSURE_MISMATCH: candidate contains both lakefile.toml and lakefile.lean; keep only the single trusted lakefile.",
+      );
+    }
+  }
+  if (flags["trusted-lakefile"]) {
+    const trustedLakePath = path.resolve(flags["trusted-lakefile"]);
+    if (!fs.existsSync(trustedLakePath)) {
+      throw new Error(`Trusted lakefile not found: ${trustedLakePath}`);
+    }
+    const baseName = path.basename(trustedLakePath);
+    if (baseName !== "lakefile.toml" && baseName !== "lakefile.lean") {
+      throw new Error(
+        `Invalid --trusted-lakefile "${baseName}": expected basename "lakefile.toml" or "lakefile.lean".`,
+      );
+    }
+    const otherName = baseName === "lakefile.toml" ? "lakefile.lean" : "lakefile.toml";
+    if (fs.existsSync(path.join(projectDir, otherName))) {
+      throw new Error(
+        `TRUST_CLOSURE_MISMATCH: candidate contains unexpected ${otherName} alongside trusted ${baseName}.`,
+      );
+    }
+    const candidateLakePath = path.join(projectDir, baseName);
+    if (!fs.existsSync(candidateLakePath)) {
+      throw new Error(`TRUST_CLOSURE_MISMATCH: candidate ${baseName} is missing.`);
+    }
+    const trustedLakeBytes = fs.readFileSync(trustedLakePath);
+    const candidateLakeBytes = fs.readFileSync(candidateLakePath);
+    if (!trustedLakeBytes.equals(candidateLakeBytes)) {
+      throw new Error(
+        `TRUST_CLOSURE_MISMATCH: candidate ${baseName} bytes differ from --trusted-lakefile.`,
+      );
+    }
+    lakefileSha = sha256Hex(candidateLakeBytes);
+  } else if (hasLakeToml && !hasLakeLean) {
+    lakefileSha = sha256Hex(fs.readFileSync(lakeTomlPath));
+  } else if (hasLakeLean && !hasLakeToml) {
+    lakefileSha = sha256Hex(fs.readFileSync(lakeLeanPath));
+  }
+
   let challengeExportPath = null;
   let challengeExportSha = null;
   if (flags["challenge-export"]) {
@@ -691,6 +750,7 @@ export function runLeanCheck(
     challenge_export_sha256: challengeExportSha,
     checker_policy: checkerPolicy,
     dependency_manifest_sha256: sha256Hex(candidateManifestBytes),
+    lakefile_sha256: lakefileSha,
     mode,
     overrides_used: Boolean(flags["lake-bin"] || flags["bwrap-bin"] || process.env.COMPARATOR_BWRAP),
     permitted_axioms: parsedConfig.permitted_axioms,

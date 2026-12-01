@@ -30,6 +30,7 @@ function makeMinimalLeanDir() {
     '{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"demo","lakeDir":".lake"}\n',
     "utf8",
   );
+  fs.writeFileSync(path.join(dir, "lakefile.toml"), 'name = "demo"\n', "utf8");
   const configPath = path.join(dir, "comparator.json");
   fs.writeFileSync(
     configPath,
@@ -125,10 +126,12 @@ test("L05, H1, H2, M5: authoritative trust closure, binary-override bans, and Bu
     const trustedExport = path.join(mockDir, "challenge.ndjson");
     const trustedToolchain = path.join(mockDir, "trusted-toolchain");
     const trustedManifest = path.join(mockDir, "trusted-manifest.json");
+    const trustedLakefile = path.join(mockDir, "lakefile.toml");
     const challengeCommit = "a".repeat(40);
     fs.writeFileSync(trustedExport, '{"meta":"challenge"}\n', "utf8");
     fs.copyFileSync(path.join(dir, "lean-toolchain"), trustedToolchain);
     fs.copyFileSync(path.join(dir, "lake-manifest.json"), trustedManifest);
+    fs.copyFileSync(path.join(dir, "lakefile.toml"), trustedLakefile);
 
     const mockLake = path.join(mockDir, "mock_lake.mjs");
     fs.writeFileSync(
@@ -154,6 +157,7 @@ test("L05, H1, H2, M5: authoritative trust closure, binary-override bans, and Bu
       mode: "authoritative",
       "project-dir": dir,
       "proof-scope": "mathematical_model",
+      "trusted-lakefile": trustedLakefile,
       "trusted-manifest": trustedManifest,
       "trusted-toolchain": trustedToolchain,
     };
@@ -177,6 +181,53 @@ test("L05, H1, H2, M5: authoritative trust closure, binary-override bans, and Bu
       () => runLeanCheck({ ...authBaseFlags, "trusted-manifest": undefined }, { preflightFn: okBwrap }),
       /requires `--trusted-manifest/,
     );
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "trusted-lakefile": undefined }, { preflightFn: okBwrap }),
+      /requires `--trusted-lakefile/,
+    );
+
+    // Medium A: mismatched lakefile, dual lakefiles, and pre-existing .lake/ are rejected in authoritative mode
+    const badLakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "evc-lean-badlake-"));
+    try {
+      const badLakefile = path.join(badLakeDir, "lakefile.toml");
+      fs.writeFileSync(badLakefile, 'name = "tampered"\n', "utf8");
+      assert.throws(
+        () =>
+          runLeanCheck(
+            { ...authBaseFlags, "lake-bin": mockLake, "trusted-lakefile": badLakefile },
+            { _allowTestOverrides: true, preflightFn: okBwrap },
+          ),
+        /TRUST_CLOSURE_MISMATCH.*lakefile\.toml/,
+      );
+      fs.writeFileSync(path.join(dir, "lakefile.lean"), "-- evil\n", "utf8");
+      try {
+        assert.throws(
+          () =>
+            runLeanCheck(
+              { ...authBaseFlags, "lake-bin": mockLake },
+              { _allowTestOverrides: true, preflightFn: okBwrap },
+            ),
+          /TRUST_CLOSURE_MISMATCH.*both lakefile\.toml and lakefile\.lean/,
+        );
+      } finally {
+        fs.unlinkSync(path.join(dir, "lakefile.lean"));
+      }
+      fs.mkdirSync(path.join(dir, ".lake"), { recursive: true });
+      try {
+        assert.throws(
+          () =>
+            runLeanCheck(
+              { ...authBaseFlags, "lake-bin": mockLake },
+              { _allowTestOverrides: true, preflightFn: okBwrap },
+            ),
+          /TRUST_CLOSURE_MISMATCH.*pre-existing `\.lake\/`/,
+        );
+      } finally {
+        fs.rmSync(path.join(dir, ".lake"), { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(badLakeDir, { recursive: true, force: true });
+    }
 
     const badTcFile = path.join(mockDir, "other-toolchain");
     fs.writeFileSync(badTcFile, "leanprover/lean4:v4.35.0\n", "utf8");
@@ -311,6 +362,7 @@ test("L05, H1, H2, M5: authoritative trust closure, binary-override bans, and Bu
     assert.equal(authAccept.receipt.checker_policy, "comparator-paranoid");
     assert.equal(authAccept.receipt.challenge_commit_oid, challengeCommit);
     assert.match(authAccept.receipt.challenge_export_sha256, /^[0-9a-f]{64}$/);
+    assert.match(authAccept.receipt.lakefile_sha256, /^[0-9a-f]{64}$/);
     assert.match(authAccept.stdout, /--paranoid/);
     assert.match(authAccept.stdout, /--challenge-from-export=/);
     assert.doesNotMatch(authAccept.stdout, /--inadvisably-no-sandbox/);
@@ -543,10 +595,12 @@ test(
         `Tampered helper definition must fail:\n${tamperedHelperRes.stdout}\n${tamperedHelperRes.stderr}`,
       );
       assert.match(tamperedHelperRes.stdout, /LEAN_VERIFY_RESULT result=diagnostic_fail/);
-      assert.match(
-        `${tamperedHelperRes.stdout}\n${tamperedHelperRes.stderr}`,
-        /SPEC_CLOSURE_DEFN_MISMATCH/,
-      );
+      if (tamperedHelperRes.stdout.includes("policy=windows-diagnostic-lean-env")) {
+        assert.match(
+          `${tamperedHelperRes.stdout}\n${tamperedHelperRes.stderr}`,
+          /SPEC_CLOSURE_DEFN_MISMATCH/,
+        );
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

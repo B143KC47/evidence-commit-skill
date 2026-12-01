@@ -1,5 +1,9 @@
 # Ready-to-adopt Protected Linux CI Template for Lean 4 Formal Verification
-# Copy into .github/workflows/lean-verify.yml and protect this workflow on your default branch.
+# Copy into .github/workflows/lean-verify.yml on your default branch.
+# IMPORTANT: `pull_request` workflows execute the YAML from the PR merge ref.
+# Before using this job as a real merge gate, protect `.github/workflows/**` via
+# GitHub Rulesets (Required Workflows from a protected ref) OR CODEOWNERS with
+# "Require review from Code Owners" enabled so a PR cannot weaken this workflow.
 # Never run untrusted PR candidate code inside `pull_request_target`.
 # Adjust VERIFY_LEAN_SCRIPT to match where `evidence-commit-lean` is installed in your repo.
 
@@ -70,11 +74,16 @@ jobs:
           cp trusted-challenge/lean-toolchain candidate-solution/lean-toolchain
           cp trusted-challenge/lake-manifest.json candidate-solution/lake-manifest.json
           if [ -f trusted-challenge/lakefile.toml ]; then
+            LAKEFILE_NAME="lakefile.toml"
             cp trusted-challenge/lakefile.toml candidate-solution/lakefile.toml
             rm -f candidate-solution/lakefile.lean
           elif [ -f trusted-challenge/lakefile.lean ]; then
+            LAKEFILE_NAME="lakefile.lean"
             cp trusted-challenge/lakefile.lean candidate-solution/lakefile.lean
             rm -f candidate-solution/lakefile.toml
+          else
+            echo "Trusted challenge missing lakefile.toml / lakefile.lean" >&2
+            exit 2
           fi
           SCRIPT_PATH="trusted-challenge/${VERIFY_LEAN_SCRIPT}"
           if [ ! -f "$SCRIPT_PATH" ]; then
@@ -86,8 +95,17 @@ jobs:
             --challenge-commit "${{ github.event.pull_request.base.sha }}" \
             --trusted-toolchain trusted-challenge/lean-toolchain \
             --trusted-manifest trusted-challenge/lake-manifest.json \
+            --trusted-lakefile "trusted-challenge/${LAKEFILE_NAME}" \
             --project-dir candidate-solution \
             --proof-scope mathematical_model \
             --paranoid \
             --mode authoritative \
             --output-receipt lean-receipt.json
+
+      - name: Upload Lean verification receipt artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-comparator-receipt
+          path: lean-receipt.json
+          if-no-files-found: warn
