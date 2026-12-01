@@ -1,0 +1,67 @@
+# Ready-to-adopt Protected Linux CI Template for Lean 4 Formal Verification
+# Copy into .github/workflows/lean-verify.yml and protect this workflow on your default branch.
+# Never run untrusted PR candidate code inside `pull_request_target`.
+
+name: Lean 4 Authoritative Comparator
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lean-comparator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Preflight Bubblewrap sandbox (fail closed)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net true
+
+      - name: Checkout trusted base specification closure
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: trusted-challenge
+
+      - name: Checkout candidate PR revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate-solution
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned Lean toolchain from trusted challenge
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          TOOLCHAIN="$(tr -d '\r\n' < trusted-challenge/lean-toolchain)"
+          "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+
+      - name: Export trusted challenge closure outside candidate control
+        working-directory: trusted-challenge
+        run: |
+          lake build
+          lake env leanexport Challenge > ../trusted-challenge.ndjson
+
+      - name: Judge candidate proof with sandboxed lake comparator (--paranoid)
+        run: |
+          rm -rf candidate-solution/.lake
+          node trusted-challenge/skills/evidence-commit-lean/scripts/verify_lean.mjs check \
+            --config trusted-challenge/comparator.json \
+            --challenge-export trusted-challenge.ndjson \
+            --challenge-commit "${{ github.event.pull_request.base.sha }}" \
+            --project-dir candidate-solution \
+            --proof-scope mathematical_model \
+            --paranoid \
+            --mode authoritative \
+            --output-receipt lean-receipt.json
