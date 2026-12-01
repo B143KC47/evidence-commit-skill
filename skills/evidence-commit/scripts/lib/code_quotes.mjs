@@ -28,7 +28,7 @@ const FORBIDDEN_NOTE_CTRL_RE =
 const RESERVED_NOTE_TRAILER_RE =
   /(?:^|\s)(?:Evidence-ID|Evidence-Schema|Code-Quote|UI-Evidence|UI-Impact|AI-Planned-By|AI-Implemented-By|AI-Reviewed-By):/i;
 const FORBIDDEN_CODE_DISPLAY_CTRL_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
 
 function cleanGitEnv() {
   const env = { ...process.env };

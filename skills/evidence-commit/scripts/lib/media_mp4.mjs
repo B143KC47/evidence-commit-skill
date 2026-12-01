@@ -187,23 +187,48 @@ export function validateMp4Structure(buf) {
       hasAvcC: false,
       height: 0,
       sampleEntries: [],
+      sawHdlr: false,
+      sawMdia: false,
+      sawMinf: false,
+      sawStbl: false,
+      sawStsd: false,
       width: 0,
     };
 
     parseChildren(trakBox.bodyStart, trakBox.bodyEnd, depth + 1, (child, d1) => {
       if (child.type === "mdia") {
+        if (trackInfo.sawMdia) {
+          throw new Error("Duplicate `mdia` box inside MP4 `trak`.");
+        }
+        trackInfo.sawMdia = true;
         parseChildren(child.bodyStart, child.bodyEnd, d1 + 1, (mChild, d2) => {
           if (mChild.type === "hdlr") {
+            if (trackInfo.sawHdlr) {
+              throw new Error("Duplicate `hdlr` box inside MP4 `mdia`.");
+            }
+            trackInfo.sawHdlr = true;
             // hdlr FullBox: version(1)+flags(3)+pre_defined(4)+handler_type(4)
             if (mChild.bodyEnd - mChild.bodyStart < 12) {
               throw new Error("Truncated MP4 `hdlr` box.");
             }
             trackInfo.handlerType = buf.toString("ascii", mChild.bodyStart + 8, mChild.bodyStart + 12);
           } else if (mChild.type === "minf") {
+            if (trackInfo.sawMinf) {
+              throw new Error("Duplicate `minf` box inside MP4 `mdia`.");
+            }
+            trackInfo.sawMinf = true;
             parseChildren(mChild.bodyStart, mChild.bodyEnd, d2 + 1, (minfChild, d3) => {
               if (minfChild.type === "stbl") {
+                if (trackInfo.sawStbl) {
+                  throw new Error("Duplicate `stbl` box inside MP4 `minf`.");
+                }
+                trackInfo.sawStbl = true;
                 parseChildren(minfChild.bodyStart, minfChild.bodyEnd, d3 + 1, (stblChild, d4) => {
                   if (stblChild.type === "stsd") {
+                    if (trackInfo.sawStsd) {
+                      throw new Error("Duplicate `stsd` box inside MP4 `stbl`.");
+                    }
+                    trackInfo.sawStsd = true;
                     parseStsd(stblChild, trackInfo, d4 + 1);
                   }
                 });

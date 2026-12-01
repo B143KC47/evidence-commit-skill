@@ -267,6 +267,46 @@ test("V01b: end-to-end v1 and v2 commits omit Evidence-Schema trailer and remain
     assert.doesNotMatch(v2Raw, /^Evidence-Schema:/m);
     assert.match(v2Raw, /^AI-Reviewed-By: claude-opus-5-5-high via Antigravity CLI$/m);
     assert.match(v2Raw, /^UI-Evidence: route=\/panel viewport=1280x720 before=none\(/m);
+
+    // M4: Historical v2 commit whose Why: prose starts a line with "Code-Quote:" or "AI-Planned-By:"
+    // (which were NOT reserved in v2!) MUST still re-verify cleanly when scoped strictly to the trailer block.
+    const oldOid = runGit("rev-parse", "HEAD");
+    const oldMsg = runGit("log", "-1", "--format=%B", "HEAD");
+    const legacyWhy =
+      "Establish frozen v2 commit compatibility fixture with reviewers and ui.notes.\nCode-Quote: legacy prose line\nAI-Planned-By: legacy prose line";
+    const amendedMsg = oldMsg.replace(
+      "Establish frozen v2 commit compatibility fixture with reviewers and ui.notes.",
+      legacyWhy,
+    );
+    const msgFile = path.join(dir, ".git", "legacy-v2-msg.txt");
+    fs.writeFileSync(msgFile, amendedMsg, "utf8");
+    runGit("commit", "--amend", "-F", msgFile);
+    fs.unlinkSync(msgFile);
+    const newOid = runGit("rev-parse", "HEAD");
+    const mapPathOld = path.join(dir, ".git", "proof-commit", "commits", `${oldOid}.json`);
+    const mapData = JSON.parse(fs.readFileSync(mapPathOld, "utf8"));
+    const bundleManifestPath = path.join(
+      dir,
+      ".git",
+      "proof-commit",
+      "bundles",
+      mapData.evidence_id.replace(/^sha256:/, ""),
+      "manifest.json",
+    );
+    const bundleManifest = JSON.parse(fs.readFileSync(bundleManifestPath, "utf8"));
+    bundleManifest.why = legacyWhy;
+    fs.writeFileSync(bundleManifestPath, `${JSON.stringify(bundleManifest, null, 2)}\n`, "utf8");
+    fs.writeFileSync(
+      path.join(dir, ".git", "proof-commit", "commits", `${newOid}.json`),
+      `${JSON.stringify({ ...mapData, commit_oid: newOid }, null, 2)}\n`,
+      "utf8",
+    );
+    const reverifyLegacyV2 = runCli(["inspect", "HEAD"]);
+    assert.equal(
+      reverifyLegacyV2.status,
+      0,
+      `Historical v2 commit with v3-like text inside Why: must still verify:\n${reverifyLegacyV2.stderr}`,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -6,6 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { validateV3Payload } from "../skills/evidence-commit/scripts/lib/canonical.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.resolve(
   __dirname,
@@ -83,6 +85,23 @@ test("R01, R02, R03, R04, R05, V06: record-review parent/tree binding, same-mode
     ]);
     assert.notEqual(staleParentRes.status, 0);
     assert.match(staleParentRes.stderr, /STALE_REVIEW_TARGET/);
+
+    // M2: same model/harness via plain commit --reviewed-by (without record-review --context separate_session) -> rejected!
+    const rejectUnboundSameModel = runCli([
+      "verify",
+      "--type",
+      "feat",
+      "--title",
+      "test unbound same-model guard",
+      "--why",
+      "Ensure same-model review via plain --reviewed-by is also blocked without separate_session.",
+      "--implemented-by",
+      "gemini-4-neon-xhigh via Antigravity",
+      "--reviewed-by",
+      "gemini-4-neon-xhigh via Antigravity",
+    ]);
+    assert.notEqual(rejectUnboundSameModel.status, 0);
+    assert.match(rejectUnboundSameModel.stderr, /--context separate_session/);
 
     // R05: same model/harness as implementer without --context separate_session -> rejected at verify/commit
     const recSameModel = runCli([
@@ -242,6 +261,58 @@ test("R01, R02, R03, R04, R05, V06: record-review parent/tree binding, same-mode
     // R04: legacy commit --reviewed-by MUST NOT synthesize reviewed_tree_oid!
     assert.equal(unboundRev.reviewed_tree_oid, undefined);
     assert.equal(unboundRev.reviewed_parent_oid, undefined);
+    // M1: validateV3Payload rejects forged reviewed_tree_oid or reviewed_parent_oid not matching commit parent/tree
+    const baseV3 = {
+      after: manifest.after,
+      before: manifest.before,
+      case_name: manifest.case_name,
+      contributors: manifest.contributors,
+      overlay: manifest.overlay,
+      parent_oid: manifest.parent_oid,
+      schema_version: 3,
+      scope: manifest.scope,
+      tree_oid: manifest.tree_oid,
+      type: manifest.type,
+      ui: manifest.ui,
+      verification_mode: manifest.verification_mode,
+    };
+    validateV3Payload(baseV3);
+    assert.throws(
+      () =>
+        validateV3Payload({
+          ...baseV3,
+          contributors: {
+            ...baseV3.contributors,
+            review: [
+              {
+                harness: "Antigravity CLI",
+                model: "claude-opus-5-5-high",
+                reviewed_parent_oid: parent1,
+                reviewed_tree_oid: "9".repeat(40),
+              },
+            ],
+          },
+        }),
+      /reviewed target .* does not match commit/,
+    );
+    assert.throws(
+      () =>
+        validateV3Payload({
+          ...baseV3,
+          contributors: {
+            ...baseV3.contributors,
+            review: [
+              {
+                harness: "Antigravity CLI",
+                model: "claude-opus-5-5-high",
+                reviewed_parent_oid: "8".repeat(40),
+                reviewed_tree_oid: tree1,
+              },
+            ],
+          },
+        }),
+      /reviewed target .* does not match commit/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -346,7 +417,26 @@ test("R06: publish-pr binds branch review to base/head comparison and invalidate
     assert.notEqual(badBaseTarget.status, 0);
     assert.match(badBaseTarget.stderr, /STALE_PR_REVIEW_TARGET/);
 
-    // Publish with exact base1..headOid review target + Branch AI-Planned-By
+    // M3: First publish with an UNBOUND branch reviewer (no --reviewed-base/--reviewed-head)
+    const pubUnbound = runCli([
+      "publish-pr",
+      "--base",
+      "main",
+      "--repo",
+      "octo/repo",
+      "--skip-push-check",
+      "--reviewed-by",
+      "gpt-6.2-astra (xhigh) via Codex CLI",
+      "--gh-bin",
+      mockGh,
+    ]);
+    assert.equal(pubUnbound.status, 0, pubUnbound.stderr);
+    const prUnbound = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.match(prUnbound.body, /`gpt-6\.2-astra \(xhigh\)` via `Codex CLI` _\(self-attested\)_/);
+    assert.doesNotMatch(prUnbound.body, /base\/head comparison/);
+
+    // Publish with exact base1..headOid review target + Branch AI-Planned-By ->
+    // MUST NOT retroactively stamp base/head comparison onto the earlier unbound reviewer (M3)!
     const pub1 = runCli([
       "publish-pr",
       "--base",
@@ -370,7 +460,11 @@ test("R06: publish-pr binds branch review to base/head comparison and invalidate
     assert.equal(pub1.status, 0, pub1.stderr);
     const pr1 = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     assert.match(pr1.body, /Branch AI-Planned-By:.*`gpt-6-pro` via `ChatGPT Web`/);
-    assert.match(pr1.body, /Branch AI-Reviewed-By:.*base\/head comparison/);
+    assert.match(
+      pr1.body,
+      /`claude-opus-5-5-high` via `Antigravity CLI` _\(self-attested; base\/head comparison/,
+    );
+    assert.match(pr1.body, /`gpt-6\.2-astra \(xhigh\)` via `Codex CLI` _\(self-attested\)_/);
 
     // R06: Advance main branch to base2 while feat/pr-prov HEAD stays unchanged!
     runGit("checkout", "main");

@@ -3,6 +3,7 @@
  * Prevents lost updates under concurrent multi-agent CLI calls (S01).
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -26,33 +27,36 @@ function isPidAlive(pid) {
 function acquireLock(runDir, { timeoutMs = 8000, staleMs = 30000 } = {}) {
   fs.mkdirSync(runDir, { recursive: true });
   const lockPath = path.join(runDir, ".state.lock");
+  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, "utf8");
+        fs.writeFileSync(fd, `${token}\n`, "utf8");
       } catch {
         // ignore best-effort owner metadata write
       }
-      return { fd, lockPath };
+      return { fd, lockPath, token };
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
 
-      // Stale lock recovery only if lock file is old AND recorded PID is dead
+      // Stale lock recovery: claim atomically via rename before unlinking so two waiters never unlink a fresh lock
       try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > staleMs) {
           const content = fs.readFileSync(lockPath, "utf8").trim();
           const pid = Number.parseInt(content.split(":")[0] || "", 10);
           if (!Number.isInteger(pid) || !isPidAlive(pid)) {
-            fs.rmSync(lockPath, { force: true });
+            const staleClaim = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+            fs.renameSync(lockPath, staleClaim);
+            fs.rmSync(staleClaim, { force: true });
             continue;
           }
         }
       } catch {
-        // lock vanished or unreadable during contention; retry
+        // lock vanished or another waiter claimed it; retry
       }
 
       if (Date.now() >= deadline) {
@@ -72,9 +76,12 @@ function releaseLock(handle) {
     // ignore close error
   }
   try {
-    fs.rmSync(handle.lockPath, { force: true });
+    const current = fs.readFileSync(handle.lockPath, "utf8").trim();
+    if (current === handle.token) {
+      fs.rmSync(handle.lockPath, { force: true });
+    }
   } catch {
-    // ignore unlink race
+    // lock already gone or unowned
   }
 }
 

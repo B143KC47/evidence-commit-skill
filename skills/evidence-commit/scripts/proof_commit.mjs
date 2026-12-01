@@ -43,10 +43,12 @@ import {
   ALLOWED_REVIEW_CONTEXTS,
   assertSameModelReviewSeparation,
   contributorIdentityKey,
+  formatBranchReviewMarkdown,
   formatCommitReviewMarkdown,
   formatContributorMarkdown,
   formatContributorTrailer,
   loadLocalPrContributors,
+  normalizePrReviewList,
   normalizeV3ContributorsRole,
   saveLocalPrContributors,
 } from "./lib/provenance.mjs";
@@ -119,7 +121,9 @@ const RESERVED_TRAILER_INLINE_RE =
 const RESERVED_SUMMARY_KEYWORD_RE =
   /(?:Evidence-?ID|Evidence-?Schema|Code-?Quote|UI-?Evidence|UI-?Impact|AI-?Planned-?By|AI-?Implemented-?By|AI-?Reviewed-?By|Verification\s+Evidence)/i;
 const EVIDENCE_ID_RE = /^sha256:[0-9a-f]{64}$/;
+const ALLOWED_IMAGE_EXTS = new Set(["png", "jpg", "webp"]);
 const ALLOWED_UI_EXTS = new Set(["png", "jpg", "webp", "mp4"]);
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_REVIEWERS = 16;
 const TRUSTED_HOSTED_ASSET_URL_RE =
   /^https:\/\/(?:github\.com\/user-attachments\/assets\/[0-9A-Za-z._-]+|(?:private-)?user-images\.githubusercontent\.com\/[0-9]+\/[0-9A-Za-z._-]+)$/;
@@ -1679,10 +1683,11 @@ export async function verifyHostedAssetBytes(
       `Failed to fetch hosted ${mediaLabel} for SHA-256 verification (${isCookieGatedHtml ? "received HTML login gate" : `HTTP ${res.status}`}); pass --allow-private-unverified-assets if publishing to a private repository with cookie-gated attachments.`,
     );
   }
-  const maxBytes = mediaKind === "video" ? MAX_MP4_BYTES : 64 * 1024 * 1024;
+  const maxBytes = mediaKind === "video" ? MAX_MP4_BYTES : MAX_IMAGE_BYTES;
+  const maxLabel = mediaKind === "video" ? `${MAX_MP4_BYTES}-byte` : "64 MiB";
   const declaredLen = Number(res.headers?.get?.("content-length") || 0);
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
+    throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
   }
   let buf;
   if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
@@ -1692,7 +1697,7 @@ export async function verifyHostedAssetBytes(
       const b = Buffer.from(chunk);
       total += b.length;
       if (total > maxBytes) {
-        throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
+        throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
       }
       chunks.push(b);
     }
@@ -1701,7 +1706,7 @@ export async function verifyHostedAssetBytes(
     const ab = await res.arrayBuffer();
     buf = Buffer.from(ab);
     if (buf.length > maxBytes) {
-      throw new Error(`Hosted ${mediaLabel} exceeds ${maxBytes}-byte limit.`);
+      throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
     }
   }
   if (expectedByteLength !== null && buf.length !== expectedByteLength) {
@@ -1912,8 +1917,11 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
     throw new Error(`Stored manifest.why on ${oid.slice(0, 12)} drifted from verified commit message.`);
   }
 
-  const schemaTrailerMatches = [...bodyBlock.matchAll(/^Evidence-Schema:\s*(\S+)\s*$/gm)];
-  const codeQuoteTrailerMatches = [...bodyBlock.matchAll(/^Code-Quote:\s*(.+?)\s*$/gm)];
+  const trimmedBody = bodyBlock.replace(/\r\n/g, "\n").trimEnd();
+  const lastBlankIdx = trimmedBody.lastIndexOf("\n\n");
+  const trailerBlock = lastBlankIdx >= 0 ? trimmedBody.slice(lastBlankIdx + 2) : trimmedBody;
+  const schemaTrailerMatches = [...trailerBlock.matchAll(/^Evidence-Schema:\s*(\S+)\s*$/gm)];
+  const codeQuoteTrailerMatches = [...trailerBlock.matchAll(/^Code-Quote:\s*(.+?)\s*$/gm)];
 
   const noUiImpactReason =
     manifest.no_ui_impact_reason !== undefined && manifest.no_ui_impact_reason !== null
@@ -2057,7 +2065,7 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
       `Git commit ${oid.slice(0, 12)} Evidence-ID trailer missing, duplicated, or mismatched with recomputed digest.`,
     );
   }
-  const gitPlanLines = [...bodyBlock.matchAll(/^AI-Planned-By:\s*(.+?)\s*$/gm)].map(
+  const gitPlanLines = [...trailerBlock.matchAll(/^AI-Planned-By:\s*(.+?)\s*$/gm)].map(
     (m) => `AI-Planned-By: ${m[1]}`,
   );
   if (
@@ -2068,7 +2076,7 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
       `Git commit ${oid.slice(0, 12)} AI-Planned-By trailers disagree with verified manifest contributors.`,
     );
   }
-  const gitImplLines = [...bodyBlock.matchAll(/^AI-Implemented-By:\s*(.+?)\s*$/gm)].map(
+  const gitImplLines = [...trailerBlock.matchAll(/^AI-Implemented-By:\s*(.+?)\s*$/gm)].map(
     (m) => `AI-Implemented-By: ${m[1]}`,
   );
   if (
@@ -2158,19 +2166,29 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
     for (const kind of ["before", "after"]) {
       const meta = ud[kind];
       if (!meta) continue;
-      if (!ALLOWED_UI_EXTS.has(meta.ext)) {
-        throw new Error(`Invalid stored UI media extension "${meta.ext}" on ${oid.slice(0, 12)}.`);
+      const isVideo = manifest.schema_version >= 3 && cu[kind]?.kind === "video";
+      if (manifest.schema_version >= 3) {
+        const canonicalSlot = cu[kind];
+        if (!canonicalSlot) {
+          throw new Error(`Stored ui_details.${kind} present without canonical v3 ui.${kind} on ${oid.slice(0, 12)}.`);
+        }
+        const metaKind = meta.kind || (meta.ext === "mp4" ? "video" : "image");
+        const metaFormat = normalizeV3MediaFormat(meta.format || meta.ext);
+        const expectedExt = canonicalSlot.format === "jpeg" ? "jpg" : canonicalSlot.format;
+        if (metaKind !== canonicalSlot.kind || metaFormat !== canonicalSlot.format || meta.ext !== expectedExt) {
+          throw new Error(
+            `Stored ui_details.${kind} media metadata (${metaKind}/${metaFormat}/.${meta.ext}) drifted from canonical v3 ui.${kind} (${canonicalSlot.kind}/${canonicalSlot.format}) on ${oid.slice(0, 12)}.`,
+          );
+        }
+      } else if (!ALLOWED_IMAGE_EXTS.has(meta.ext)) {
+        throw new Error(`Invalid stored UI screenshot extension "${meta.ext}" on v${manifest.schema_version} commit ${oid.slice(0, 12)}.`);
       }
       const mediaPath = path.join(bundleDir, "ui", `${kind}.${meta.ext}`);
       if (!fs.existsSync(mediaPath)) {
         throw new Error(`Missing stored UI media ui/${kind}.${meta.ext} on ${oid.slice(0, 12)}.`);
       }
       const bytes = fs.readFileSync(mediaPath);
-      const isVideo = manifest.schema_version >= 3 && cu[kind]?.kind === "video";
       if (isVideo) {
-        if (meta.ext !== "mp4") {
-          throw new Error(`Stored v3 video ${kind} must use .mp4 extension on ${oid.slice(0, 12)}.`);
-        }
         validateMp4Structure(bytes);
       } else {
         parseImageDimensions(bytes);
@@ -2598,7 +2616,6 @@ async function cmdPublishPr(argv) {
   const priorLocal = flags["clear-contributors"]
     ? {
         contributors: { implementation: [], planning: [], review: [] },
-        reviewTargetRecorded: false,
       }
     : loadLocalPrContributors(
         commonDir,
@@ -2608,11 +2625,18 @@ async function cmdPublishPr(argv) {
         effectiveBaseOid,
         parseReviewerSpec,
       );
+  const annotatedExtraReviewers = prExtraReviewers.map((r) =>
+    hasReviewedBase
+      ? { ...r, reviewed_base_oid: effectiveBaseOid, reviewed_head_oid: headOid }
+      : { harness: r.harness, model: r.model },
+  );
   const mergeRoleIdempotent = (priorList, extraList, roleName) => {
     const byKey = new Map();
     for (const item of priorList) byKey.set(contributorIdentityKey(item), item);
     for (const item of extraList) byKey.set(contributorIdentityKey(item), item);
-    return normalizeV3ContributorsRole([...byKey.values()], roleName, parseReviewerSpec);
+    return roleName === "review"
+      ? normalizePrReviewList([...byKey.values()], parseReviewerSpec)
+      : normalizeV3ContributorsRole([...byKey.values()], roleName, parseReviewerSpec);
   };
   const branchContributors = {
     implementation: mergeRoleIdempotent(
@@ -2623,18 +2647,15 @@ async function cmdPublishPr(argv) {
     planning: mergeRoleIdempotent(priorLocal.contributors.planning, prExtraPlanned, "planning"),
     review: flags["clear-reviewers"]
       ? []
-      : mergeRoleIdempotent(priorLocal.contributors.review, prExtraReviewers, "review"),
+      : mergeRoleIdempotent(priorLocal.contributors.review, annotatedExtraReviewers, "review"),
   };
-  const branchReviewTargetRecorded =
-    branchContributors.review.length > 0 &&
-    (hasReviewedBase || (priorLocal.reviewTargetRecorded && prExtraReviewers.length === 0));
   saveLocalPrContributors(
     commonDir,
     qualifiedPrKeySlug,
     baseBranch,
     headOid,
     effectiveBaseOid,
-    { contributors: branchContributors, reviewTargetRecorded: branchReviewTargetRecorded },
+    { contributors: branchContributors },
     writeFileAtomic,
   );
 
@@ -2674,12 +2695,11 @@ async function cmdPublishPr(argv) {
       );
     }
     if (branchContributors.review.length > 0) {
-      const reviewTag = branchReviewTargetRecorded
-        ? `_(self-attested; base/head comparison \`${effectiveBaseOid.slice(0, 12)}..${headOid.slice(0, 12)}\` recorded)_`
-        : "_(self-attested)_";
-      sectionLines.push(
-        `- **Branch AI-Reviewed-By:** ${branchContributors.review.map(formatContributorMarkdown).join(", ")} ${reviewTag}`,
-      );
+      const allSameUnbound = branchContributors.review.every((r) => !r.reviewed_base_oid);
+      const renderedReviews = allSameUnbound
+        ? `${branchContributors.review.map(formatContributorMarkdown).join(", ")} _(self-attested)_`
+        : branchContributors.review.map(formatBranchReviewMarkdown).join(", ");
+      sectionLines.push(`- **Branch AI-Reviewed-By:** ${renderedReviews}`);
     }
     if (missingCommits.length > 0) {
       sectionLines.push(
@@ -2776,9 +2796,7 @@ async function cmdPublishPr(argv) {
 
       if (manifest.ui_details) {
         const ui = manifest.ui_details;
-        const isVideoUi =
-          (manifest.schema_version >= 3 && manifest.ui?.after?.kind === "video") ||
-          ui.after?.kind === "video";
+        const isVideoUi = manifest.schema_version >= 3 && manifest.ui?.after?.kind === "video";
 
         if (isVideoUi) {
           const resolveVideoSlot = (kind, metaObj) => {
@@ -3420,8 +3438,23 @@ async function cmdAttachUi(argv) {
   const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
   const uiDir = path.join(runDir, "ui");
 
+  const readBoundedMediaFile = (filePath) => {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      throw new Error(`Visual evidence path is not a regular file: ${filePath}`);
+    }
+    const isMp4Path = path.extname(filePath).toLowerCase() === ".mp4";
+    const cap = isMp4Path ? MAX_MP4_BYTES : MAX_IMAGE_BYTES;
+    if (stat.size > cap) {
+      throw new Error(
+        `Visual evidence file exceeds maximum size limit (${stat.size} > ${cap} bytes).`,
+      );
+    }
+    return fs.readFileSync(filePath);
+  };
+
   const afterPathResolved = path.resolve(flags.after);
-  const afterBytes = fs.readFileSync(afterPathResolved);
+  const afterBytes = readBoundedMediaFile(afterPathResolved);
   const afterInfo = validateVisualMedia(afterBytes, afterPathResolved);
   const afterHash = sha256Hex(afterBytes);
   const afterExt = afterInfo.ext;
@@ -3430,7 +3463,7 @@ async function cmdAttachUi(argv) {
   let beforeEntry = null;
   if (flags.before) {
     const beforePathResolved = path.resolve(flags.before);
-    beforeBytes = fs.readFileSync(beforePathResolved);
+    beforeBytes = readBoundedMediaFile(beforePathResolved);
     const beforeInfo = validateVisualMedia(beforeBytes, beforePathResolved);
     if (beforeInfo.kind !== afterInfo.kind) {
       throw new Error(
@@ -3864,6 +3897,7 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, multiContributors =
       "review",
       parseReviewerSpec,
     );
+    assertSameModelReviewSeparation(combinedReviews, v3Implemented);
     const contribObj = {};
     if (v3Planned.length > 0) contribObj.planning = v3Planned;
     if (v3Implemented.length > 0) contribObj.implementation = v3Implemented;

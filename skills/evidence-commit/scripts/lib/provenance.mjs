@@ -114,16 +114,62 @@ export function formatCommitReviewMarkdown(entry, isV3) {
   return `${base} _(self-attested; reviewed revision not recorded)_`;
 }
 
-export function assertSameModelReviewSeparation(recordedReviews, implementedList) {
-  if (!recordedReviews?.length || !implementedList?.length) return;
+export function formatBranchReviewMarkdown(entry) {
+  const base = formatContributorMarkdown(entry);
+  if (entry.reviewed_base_oid && entry.reviewed_head_oid) {
+    return `${base} _(self-attested; base/head comparison \`${entry.reviewed_base_oid.slice(0, 12)}..${entry.reviewed_head_oid.slice(0, 12)}\` recorded)_`;
+  }
+  return `${base} _(self-attested)_`;
+}
+
+export function assertSameModelReviewSeparation(allReviews, implementedList) {
+  if (!allReviews?.length || !implementedList?.length) return;
   const implKeys = new Set(implementedList.map(contributorIdentityKey));
-  for (const rev of recordedReviews) {
+  for (const rev of allReviews) {
     if (implKeys.has(contributorIdentityKey(rev)) && rev.review_context !== "separate_session") {
       throw new Error(
-        `Reviewer "${rev.model} via ${rev.harness}" matches an implementation contributor; pass \`--context separate_session\` to \`record-review\` if an isolated review session actually audited this change.`,
+        `Reviewer "${rev.model} via ${rev.harness}" matches an implementation contributor; use \`record-review --context separate_session\` (with explicit --tree and --parent) if an isolated review session actually audited this change.`,
       );
     }
   }
+}
+
+function normalizePrReviewEntry(item, parseSpecFn) {
+  if (typeof item === "string") return parseSpecFn(item, "--reviewed-by");
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    throw new Error("Invalid PR review entry.");
+  }
+  const base = parseSpecFn(`${item.model ?? ""} via ${item.harness ?? ""}`, "--reviewed-by");
+  const hasBase = item.reviewed_base_oid !== undefined && item.reviewed_base_oid !== null;
+  const hasHead = item.reviewed_head_oid !== undefined && item.reviewed_head_oid !== null;
+  if (hasBase !== hasHead) {
+    throw new Error("Invalid PR review entry: reviewed_base_oid and reviewed_head_oid must appear together.");
+  }
+  if (hasBase) {
+    return {
+      ...base,
+      reviewed_base_oid: assertGitOid(item.reviewed_base_oid, "reviewed_base_oid"),
+      reviewed_head_oid: assertGitOid(item.reviewed_head_oid, "reviewed_head_oid"),
+    };
+  }
+  return base;
+}
+
+export function normalizePrReviewList(entries = [], parseSpecFn) {
+  const parsed = entries.map((e) => normalizePrReviewEntry(e, parseSpecFn));
+  parsed.sort(compareContributorOrdinal);
+  const seen = new Set();
+  for (const e of parsed) {
+    const k = contributorIdentityKey(e);
+    if (seen.has(k)) {
+      throw new Error(`Duplicate PR reviewer "${e.model} via ${e.harness}" is rejected.`);
+    }
+    seen.add(k);
+  }
+  if (parsed.length > MAX_CONTRIBUTORS_PER_ROLE) {
+    throw new Error(`Too many PR review entries (${parsed.length}); maximum is ${MAX_CONTRIBUTORS_PER_ROLE}.`);
+  }
+  return parsed;
 }
 
 export function loadLocalPrContributors(
@@ -136,7 +182,6 @@ export function loadLocalPrContributors(
 ) {
   const empty = {
     contributors: { implementation: [], planning: [], review: [] },
-    reviewTargetRecorded: false,
   };
   if (!/^[0-9a-f]{40,64}$/.test(headOid)) return empty;
   const prStateFile = path.join(commonDir, "proof-commit", "pr", `${headOid}.json`);
@@ -166,9 +211,8 @@ export function loadLocalPrContributors(
       contributors: {
         implementation: [],
         planning: [],
-        review: normalizeV3ContributorsRole(rawEntry, "review", parseSpecFn),
+        review: normalizePrReviewList(rawEntry, parseSpecFn),
       },
-      reviewTargetRecorded: false,
     };
   }
 
@@ -182,13 +226,19 @@ export function loadLocalPrContributors(
   }
 
   const c = rawEntry.contributors || {};
+  const loadedReviews = normalizePrReviewList(c.review || [], parseSpecFn).filter((entry) => {
+    if (entry.reviewed_head_oid && entry.reviewed_head_oid !== headOid) return false;
+    if (currentBaseOid && entry.reviewed_base_oid && entry.reviewed_base_oid !== currentBaseOid) {
+      return false;
+    }
+    return true;
+  });
   return {
     contributors: {
       implementation: normalizeV3ContributorsRole(c.implementation || [], "implementation", parseSpecFn),
       planning: normalizeV3ContributorsRole(c.planning || [], "planning", parseSpecFn),
-      review: normalizeV3ContributorsRole(c.review || [], "review", parseSpecFn),
+      review: loadedReviews,
     },
-    reviewTargetRecorded: Boolean(rawEntry.review_target_recorded),
   };
 }
 
@@ -198,7 +248,7 @@ export function saveLocalPrContributors(
   baseBranch,
   headOid,
   baseOid,
-  { contributors, reviewTargetRecorded },
+  { contributors },
   writeFileAtomicFn,
 ) {
   if (!/^[0-9a-f]{40,64}$/.test(headOid)) return;
@@ -240,7 +290,6 @@ export function saveLocalPrContributors(
         review: contributors.review,
       },
       head_oid: headOid,
-      review_target_recorded: Boolean(reviewTargetRecorded && contributors.review.length > 0),
     };
   }
 

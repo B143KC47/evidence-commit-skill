@@ -132,6 +132,30 @@ test("M01 & M02: bounded ISO-BMFF parser accepts valid avc1+avcC MP4 and rejects
     () => validateMp4Structure(Buffer.alloc(MAX_MP4_BYTES + 1)),
     /exceeds maximum size limit/,
   );
+
+  // Low #1: duplicate singleton box (e.g. two hdlr boxes inside mdia) rejected
+  const ftyp = makeBox(
+    "ftyp",
+    Buffer.concat([Buffer.from("isom", "ascii"), Buffer.alloc(4), Buffer.from("isomavc1", "ascii")]),
+  );
+  const hdlrBody = Buffer.alloc(25);
+  hdlrBody.write("vide", 8, 4, "ascii");
+  const hdlr = makeBox("hdlr", hdlrBody);
+  const vseFixed = Buffer.alloc(78);
+  vseFixed.writeUInt16BE(1, 6);
+  vseFixed.writeUInt16BE(320, 24);
+  vseFixed.writeUInt16BE(240, 26);
+  const avcC = makeBox("avcC", Buffer.from([1, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x00]));
+  const sampleEntry = makeBox("avc1", Buffer.concat([vseFixed, avcC]));
+  const stsdHeader = Buffer.alloc(8);
+  stsdHeader.writeUInt32BE(1, 4);
+  const stsd = makeBox("stsd", Buffer.concat([stsdHeader, sampleEntry]));
+  const dupHdlrMp4 = Buffer.concat([
+    ftyp,
+    makeBox("moov", makeBox("trak", makeBox("mdia", Buffer.concat([hdlr, hdlr, makeBox("minf", makeBox("stbl", stsd))])))),
+    makeBox("mdat", Buffer.from([0, 0, 0, 2, 0x65, 0x88])),
+  ]);
+  assert.throws(() => validateMp4Structure(dupHdlrMp4), /Duplicate `hdlr` box/);
 });
 
 test("M03: verifyHostedAssetBytes enforces mediaKind video, rejects HTTP 206 Partial Content, byte-length drift, and SHA-256 mismatch", async () => {

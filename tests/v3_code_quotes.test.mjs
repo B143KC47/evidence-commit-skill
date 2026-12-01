@@ -470,4 +470,17 @@ test("V02 & V04: validateV3Payload rejects gratuitous v3 records, unknown fields
       }),
     /safe integer|non-finite/,
   );
+
+  // Overlay records with disk_sha256 (produced by applyOverlayFromTree) validate cleanly in v3
+  validateV3Payload({
+    ...baseV3,
+    contributors: { planning: [{ harness: "ChatGPT Web", model: "gpt-6-pro" }] },
+    overlay: [
+      {
+        blob_oid: "1111111111111111111111111111111111111111",
+        disk_sha256: "c".repeat(64),
+        path: "tests/probe.test.mjs",
+      },
+    ],
+  });
 });

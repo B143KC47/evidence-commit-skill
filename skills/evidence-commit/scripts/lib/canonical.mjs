@@ -423,8 +423,11 @@ export function validateV3Payload(payload) {
   }
   for (let i = 0; i < payload.overlay.length; i++) {
     const o = payload.overlay[i];
-    assertOnlyKnownKeys(o, new Set(["blob_oid", "path"]), `v3.overlay[${i}]`);
+    assertOnlyKnownKeys(o, new Set(["blob_oid", "disk_sha256", "path"]), `v3.overlay[${i}]`);
     assertGitOid(o.blob_oid, `v3.overlay[${i}].blob_oid`);
+    if (o.disk_sha256 !== undefined) {
+      assertSha256Hex(o.disk_sha256, `v3.overlay[${i}].disk_sha256`);
+    }
     assertValidUnicodeString(o.path, `v3.overlay[${i}].path`);
   }
 
@@ -540,6 +543,7 @@ export function validateV3Payload(payload) {
         role === "review"
           ? new Set(["harness", "model", "review_context", "reviewed_parent_oid", "reviewed_tree_oid"])
           : new Set(["harness", "model"]);
+      const seenCaseInsensitive = new Set();
       for (let i = 0; i < list.length; i++) {
         const entry = list[i];
         assertOnlyKnownKeys(entry, allowedEntryKeys, `v3.contributors.${role}[${i}]`);
@@ -548,6 +552,11 @@ export function validateV3Payload(payload) {
         if (!entry.model || !entry.harness) {
           throw new Error(`Invalid v3.contributors.${role}[${i}]: model and harness must be non-empty.`);
         }
+        const ciKey = `${entry.model.toLowerCase()}\0${entry.harness.toLowerCase()}`;
+        if (seenCaseInsensitive.has(ciKey)) {
+          throw new Error(`Invalid v3.contributors.${role}: duplicate (model, harness) entry.`);
+        }
+        seenCaseInsensitive.add(ciKey);
         if (role === "review") {
           if (entry.review_context !== undefined) {
             if (!ALLOWED_REVIEW_CONTEXTS.has(entry.review_context)) {
@@ -567,6 +576,14 @@ export function validateV3Payload(payload) {
             assertGitOid(entry.reviewed_parent_oid, `v3.contributors.review[${i}].reviewed_parent_oid`, {
               allowNull: payload.parent_oid === null,
             });
+            if (
+              entry.reviewed_tree_oid !== payload.tree_oid ||
+              entry.reviewed_parent_oid !== payload.parent_oid
+            ) {
+              throw new Error(
+                `Invalid v3.contributors.review[${i}]: reviewed target (parent=${entry.reviewed_parent_oid}, tree=${entry.reviewed_tree_oid}) does not match commit (parent=${payload.parent_oid}, tree=${payload.tree_oid}).`,
+              );
+            }
             hasV3Feature = true;
           }
         }
