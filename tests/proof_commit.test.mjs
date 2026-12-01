@@ -99,8 +99,8 @@ test("canonical Evidence-ID matches deterministic golden vector", () => {
 test("CLI entry point runs properly from an installation path containing spaces", () => {
   const dirWithSpaces = fs.mkdtempSync(path.join(os.tmpdir(), "evcommit space dir "));
   try {
+    fs.cpSync(path.dirname(SCRIPT_PATH), dirWithSpaces, { recursive: true });
     const copiedScript = path.join(dirWithSpaces, "proof_commit.mjs");
-    fs.copyFileSync(SCRIPT_PATH, copiedScript);
     const res = spawnSync(process.execPath, [copiedScript, "--help"], {
       encoding: "utf8",
       windowsHide: true,
