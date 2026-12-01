@@ -176,14 +176,17 @@ node .agents/skills/evidence-commit/scripts/proof_commit.mjs publish-pr \
   --title "fix(validator): allow zero quantity in boundary check"
 ```
 
-当且仅当变更**确实经过了独立审查模型审计**时（切勿虚构未执行的审查或将编写代码的主会话填作审查者），可在 `commit`（绑定进 `Evidence-ID` 作为不可篡改的自声明溯源记录）或 `publish-pr`（若使用 GitHub Enterprise 远端可附加 `--allow-custom-origin --repo host/owner/repo`，私有库 Cookie 鉴权附件可附加 `--allow-private-unverified-assets`）中附加 `--reviewed-by "<model> via <harness>"`：
+当且仅当变更经过多角色协作或**独立审查模型审计**时（切勿虚构未执行的审查或将编写代码的主会话填作审查者），可通过 `--planned-by`、`--implemented-by` 与绑定目标 `(parent, tree)` 的 `record-review`（或 `--reviewed-by`）记录自声明多角色溯源（详见 [`ai-provenance.md`](../skills/evidence-commit/references/ai-provenance.md)）：
 
 ```bash
---reviewed-by "claude-opus-5-5-high via Antigravity CLI" \
---reviewed-by "gpt-6.2-astra (xhigh) via Codex CLI"
+--planned-by "gpt-6-pro via ChatGPT Web" \
+--implemented-by "gemini-4-neon-xhigh via Antigravity" \
+--reviewed-by "claude-opus-5-5-high via Antigravity CLI"
 ```
 
-当提交涉及前端界面改动（`--type ui` 或修改组件/样式文件，除非通过 `--no-ui-impact` 声明无视觉变化，否则强制要求视觉证据）时，在 `commit` 前附加 `Before | After` 截图：
+解释关键根因或未改动调用方时，可使用 `quote-code --ref P|T --path <file> --lines <N-M>` 从冻结 Git Blob 原样切片引文；涉及动效与交互时，可直接通过 `attach-ui` 附加 H.264（`avc1`）MP4 视频（`<= 10,000,000` 字节，详见 [`code-quotes-and-media.md`](../skills/evidence-commit/references/code-quotes-and-media.md)）；如需对数学/算法做 Lean 4 `lake comparator` 形式化核验，可按需安装独立伴生技能 [`skills/evidence-commit-lean`](../skills/evidence-commit-lean/SKILL.md)。
+
+当提交涉及前端界面改动（`--type ui` 或修改组件/样式文件，除非通过 `--no-ui-impact` 声明无视觉变化，否则强制要求视觉证据）时，在 `commit` 前附加 `Before | After` 截图或 MP4 录屏：
 
 ```bash
 node .agents/skills/evidence-commit/scripts/proof_commit.mjs attach-ui \

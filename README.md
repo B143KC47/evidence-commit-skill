@@ -176,14 +176,17 @@ node .agents/skills/evidence-commit/scripts/proof_commit.mjs publish-pr \
   --title "fix(validator): allow zero quantity in boundary check"
 ```
 
-When an **independent** reviewer model actually audited the change (never record unexecuted reviews or the authoring session itself), append `--reviewed-by "<model> via <harness>"` to `commit` (bound into `Evidence-ID` as immutable self-attested provenance) or `publish-pr` (pass `--allow-custom-origin --repo host/owner/repo` for GitHub Enterprise remotes, or `--allow-private-unverified-assets` on private repositories with cookie-gated attachments):
+When an **independent** reviewer model actually audited the change (never record unexecuted reviews or the authoring session itself), record multi-role self-attested provenance (`--planned-by`, `--implemented-by`, and target-bound `record-review --by "<m> via <h>" --tree <oid> --parent <oid|none>` or `--reviewed-by`; see [`ai-provenance.md`](./skills/evidence-commit/references/ai-provenance.md)):
 
 ```bash
---reviewed-by "claude-opus-5-5-high via Antigravity CLI" \
---reviewed-by "gpt-6.2-astra (xhigh) via Codex CLI"
+--planned-by "gpt-6-pro via ChatGPT Web" \
+--implemented-by "gemini-4-neon-xhigh via Antigravity" \
+--reviewed-by "claude-opus-5-5-high via Antigravity CLI"
 ```
 
-When a commit modifies UI files (`--type ui` or visual component/stylesheet changes, where visual proof is required unless `--no-ui-impact` is explained), bind `Before | After` screenshots prior to `commit`:
+When explaining subtle root causes or unchanged callers, attach **tree-bound code quotations** directly from frozen Git blobs (`quote-code --ref P|T --path <file> --lines <N-M>`), and when UI changes involve motion or animations, pass **H.264 (`avc1`) MP4 videos** (`<= 10,000,000` bytes) directly to `attach-ui` (see [`code-quotes-and-media.md`](./skills/evidence-commit/references/code-quotes-and-media.md)). For Lean 4 mathematical/algorithmic formal verification via pinned `lake comparator`, install the separate companion skill [`skills/evidence-commit-lean`](./skills/evidence-commit-lean/SKILL.md).
+
+When a commit modifies UI files (`--type ui` or visual component/stylesheet changes, where visual proof is required unless `--no-ui-impact` is explained), bind `Before | After` screenshots or MP4 recordings prior to `commit`:
 
 ```bash
 node .agents/skills/evidence-commit/scripts/proof_commit.mjs attach-ui \
