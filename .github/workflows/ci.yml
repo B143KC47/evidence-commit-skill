@@ -29,7 +29,14 @@ jobs:
           git config --global user.email "ci@example.com"
 
       - name: Syntax check
-        run: node --check skills/evidence-commit/scripts/proof_commit.mjs
+        run: |
+          node --check skills/evidence-commit/scripts/proof_commit.mjs
+          node --check skills/evidence-commit/scripts/lib/run_lock.mjs
+          node --check skills/evidence-commit/scripts/lib/canonical.mjs
+          node --check skills/evidence-commit/scripts/lib/code_quotes.mjs
+          node --check skills/evidence-commit/scripts/lib/provenance.mjs
+          node --check skills/evidence-commit/scripts/lib/media_mp4.mjs
+          node --check skills/evidence-commit-lean/scripts/verify_lean.mjs
 
       - name: Run automated test suite
         run: node --test tests/*.test.mjs

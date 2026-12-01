@@ -12,6 +12,65 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
+import {
+  assertGitOid,
+  canonicalJson,
+  compareContributorOrdinal,
+  computeEvidenceId,
+  parseJsonRejectDuplicateKeys,
+  sha256Hex,
+  validateV3Payload,
+} from "./lib/canonical.mjs";
+import {
+  assertSourceQuoteBudgets,
+  decodeCodeQuotePath,
+  encodeCodeQuotePath,
+  extractFrozenBlobQuote,
+  formatCodeQuoteTrailer,
+  guessCodeFenceLang,
+  parseCodeQuoteTrailer,
+  parseLineRange,
+  revalidateSourceQuotes,
+  splitSourceLinesExact,
+  validateQuoteNote,
+} from "./lib/code_quotes.mjs";
+import {
+  isMp4Signature,
+  MAX_MP4_BYTES,
+  validateMp4Structure,
+} from "./lib/media_mp4.mjs";
+import {
+  ALLOWED_REVIEW_CONTEXTS,
+  assertSameModelReviewSeparation,
+  contributorIdentityKey,
+  formatBranchReviewMarkdown,
+  formatCommitReviewMarkdown,
+  formatContributorMarkdown,
+  formatContributorTrailer,
+  loadLocalPrContributors,
+  normalizePrReviewList,
+  normalizeV3ContributorsRole,
+  saveLocalPrContributors,
+} from "./lib/provenance.mjs";
+import { withRunLockSync } from "./lib/run_lock.mjs";
+
+export {
+  canonicalJson,
+  computeEvidenceId,
+  decodeCodeQuotePath,
+  encodeCodeQuotePath,
+  formatCodeQuoteTrailer,
+  MAX_MP4_BYTES,
+  parseCodeQuoteTrailer,
+  parseJsonRejectDuplicateKeys,
+  parseLineRange,
+  sha256Hex,
+  splitSourceLinesExact,
+  validateMp4Structure,
+  validateQuoteNote,
+  validateV3Payload,
+};
+
 const ALLOWED_TYPES = new Set([
   "feat",
   "fix",
@@ -39,27 +98,6 @@ const SECRET_PATTERNS = [
   { category: "bearer_token", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/ },
 ];
 
-export function canonicalJson(value) {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item ?? null)).join(",")}]`;
-  }
-  const keys = Object.keys(value)
-    .filter((k) => value[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
-}
-
-export function sha256Hex(bufOrStr) {
-  return crypto.createHash("sha256").update(bufOrStr).digest("hex");
-}
-
-export function computeEvidenceId(canonicalPayload) {
-  return `sha256:${sha256Hex(Buffer.from(canonicalJson(canonicalPayload), "utf8"))}`;
-}
-
 export function validateRunId(runId) {
   if (!runId || !RUN_ID_RE.test(runId) || runId.includes("..")) {
     throw new Error(
@@ -74,16 +112,18 @@ const FORBIDDEN_DISPLAY_CTRL_RE =
 const FORBIDDEN_MULTILINE_CTRL_RE =
   /[\x00-\x08\x0b-\x1f\x7f-\x9f\r\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
 const RESERVED_TRAILER_LINE_RE =
-  /(?:^|\n)\s*(?:Evidence-ID|UI-Evidence|UI-Impact|AI-Reviewed-By):/i;
+  /(?:^|\n)\s*(?:Evidence-ID|Evidence-Schema|Code-Quote|UI-Evidence|UI-Impact|AI-Planned-By|AI-Implemented-By|AI-Reviewed-By):/i;
 const RESERVED_SECTION_LINE_RE = /(?:^|\n)\s*(?:Why|Granularity|Evidence):\s*(?:\n|$)/i;
 const RESERVED_TRAILER_START_RE =
-  /^\s*(?:Evidence-ID|UI-Evidence|UI-Impact|AI-Reviewed-By):/i;
+  /^\s*(?:Evidence-ID|Evidence-Schema|Code-Quote|UI-Evidence|UI-Impact|AI-Planned-By|AI-Implemented-By|AI-Reviewed-By):/i;
 const RESERVED_TRAILER_INLINE_RE =
-  /(?:^|\s)(?:Evidence-ID|UI-Evidence|UI-Impact|AI-Reviewed-By):/i;
+  /(?:^|\s)(?:Evidence-ID|Evidence-Schema|Code-Quote|UI-Evidence|UI-Impact|AI-Planned-By|AI-Implemented-By|AI-Reviewed-By):/i;
 const RESERVED_SUMMARY_KEYWORD_RE =
-  /(?:Evidence-?ID|UI-?Evidence|UI-?Impact|AI-?Reviewed-?By|Verification\s+Evidence)/i;
+  /(?:Evidence-?ID|Evidence-?Schema|Code-?Quote|UI-?Evidence|UI-?Impact|AI-?Planned-?By|AI-?Implemented-?By|AI-?Reviewed-?By|Verification\s+Evidence)/i;
 const EVIDENCE_ID_RE = /^sha256:[0-9a-f]{64}$/;
-const ALLOWED_UI_EXTS = new Set(["png", "jpg", "webp"]);
+const ALLOWED_IMAGE_EXTS = new Set(["png", "jpg", "webp"]);
+const ALLOWED_UI_EXTS = new Set(["png", "jpg", "webp", "mp4"]);
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_REVIEWERS = 16;
 const TRUSTED_HOSTED_ASSET_URL_RE =
   /^https:\/\/(?:github\.com\/user-attachments\/assets\/[0-9A-Za-z._-]+|(?:private-)?user-images\.githubusercontent\.com\/[0-9]+\/[0-9A-Za-z._-]+)$/;
@@ -209,59 +249,59 @@ function assertSingleLineStructuralField(rawVal, fieldLabel, maxLen = 240) {
   return trimmed;
 }
 
-function cleanReviewerToken(val, fieldLabel) {
+function cleanReviewerToken(val, fieldLabel, flagLabel = "--reviewed-by") {
   const rawStr = String(val ?? "");
   if (FORBIDDEN_DISPLAY_CTRL_RE.test(rawStr)) {
     throw new Error(
-      `Invalid --reviewed-by ${fieldLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
+      `Invalid ${flagLabel} ${fieldLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
     );
   }
   const cleaned = rawStr.replace(/\s+/g, " ").trim();
   if (!cleaned) {
     throw new Error(
-      `Invalid --reviewed-by: missing ${fieldLabel}. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
+      `Invalid ${flagLabel}: missing ${fieldLabel}. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
   if (!/^[\x20-\x7e]+$/.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} must use printable ASCII characters only.`,
+      `Invalid ${flagLabel}: ${fieldLabel} must use printable ASCII characters only.`,
     );
   }
   if (cleaned.length > 80) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} exceeds 80 characters (${cleaned.length}). Keep model and harness concise.`,
+      `Invalid ${flagLabel}: ${fieldLabel} exceeds 80 characters (${cleaned.length}). Keep model and harness concise.`,
     );
   }
   if (/[`|\[\]]/.test(cleaned) || cleaned.includes("<!--") || cleaned.includes("-->")) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} contains forbidden backtick, pipe, bracket, or HTML comment marker characters.`,
+      `Invalid ${flagLabel}: ${fieldLabel} contains forbidden backtick, pipe, bracket, or HTML comment marker characters.`,
     );
   }
   if (/(?:^|\s)(?:via|@)(?:\s|$)/i.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} contains ambiguous separator tokens ("via" or "@"); pass one "<model> via <harness>" pair per item.`,
+      `Invalid ${flagLabel}: ${fieldLabel} contains ambiguous separator tokens ("via" or "@"); pass one "<model> via <harness>" pair per item.`,
     );
   }
   if (RESERVED_TRAILER_INLINE_RE.test(cleaned)) {
     throw new Error(
-      `Invalid --reviewed-by: ${fieldLabel} must not contain reserved commit trailer keywords.`,
+      `Invalid ${flagLabel}: ${fieldLabel} must not contain reserved commit trailer keywords.`,
     );
   }
-  scanPublicTextPrivacy(cleaned, `reviewed_by_${fieldLabel}`);
+  scanPublicTextPrivacy(cleaned, `contributor_${fieldLabel}`);
   return cleaned;
 }
 
-export function parseReviewerSpec(rawSpec) {
+export function parseReviewerSpec(rawSpec, flagLabel = "--reviewed-by") {
   const rawStr = String(rawSpec ?? "");
   if (FORBIDDEN_DISPLAY_CTRL_RE.test(rawStr)) {
     throw new Error(
-      'Invalid --reviewed-by: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".',
+      `Invalid ${flagLabel}: contains control, newline, zero-width, or Unicode bidi characters. Expected "<model> via <harness>".`,
     );
   }
   const trimmed = rawStr.trim();
   if (!trimmed) {
     throw new Error(
-      'Invalid --reviewed-by: value cannot be empty. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".',
+      `Invalid ${flagLabel}: value cannot be empty. Expected "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
   let modelRaw = null;
@@ -278,15 +318,15 @@ export function parseReviewerSpec(rawSpec) {
   } else if (atMatch) {
     [, modelRaw, harnessRaw] = atMatch;
   } else {
-    scanPublicTextPrivacy(trimmed, "reviewed_by_spec");
+    scanPublicTextPrivacy(trimmed, "contributor_spec");
     throw new Error(
-      'Invalid --reviewed-by syntax: must specify both model and harness using "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".',
+      `Invalid ${flagLabel} syntax: must specify both model and harness using "<model> via <harness>", "<model> @ <harness>", or "<model> [<harness>]".`,
     );
   }
 
   return {
-    harness: cleanReviewerToken(harnessRaw, "harness"),
-    model: cleanReviewerToken(modelRaw, "model"),
+    harness: cleanReviewerToken(harnessRaw, "harness", flagLabel),
+    model: cleanReviewerToken(modelRaw, "model", flagLabel),
   };
 }
 
@@ -739,6 +779,31 @@ export function parseImageDimensions(buf) {
   throw new Error("Unsupported or corrupted image file (expected valid, decodable PNG, JPEG, or WebP).");
 }
 
+export function validateVisualMedia(buf, filePathHint = "") {
+  const lowerExt = filePathHint ? path.extname(filePathHint).toLowerCase() : "";
+  if (isMp4Signature(buf)) {
+    if (lowerExt && lowerExt !== ".mp4") {
+      throw new Error(
+        `MP4 media bytes do not match file extension "${lowerExt}" (expected ".mp4").`,
+      );
+    }
+    const info = validateMp4Structure(buf);
+    return { ...info, ext: "mp4" };
+  }
+  if (lowerExt === ".mp4") {
+    throw new Error("File has .mp4 extension but bytes are not a valid MP4 (`ftyp`) container.");
+  }
+  const img = parseImageDimensions(buf);
+  return {
+    ext: img.format === "jpeg" ? "jpg" : img.format,
+    format: img.format,
+    height: img.height,
+    kind: "image",
+    size_bytes: buf.length,
+    width: img.width,
+  };
+}
+
 function materializeTreeToDir(repoRoot, treeish, destDir, label) {
   assertSnapshotSafeTree(repoRoot, treeish, label);
   fs.mkdirSync(destDir, { recursive: true });
@@ -1098,10 +1163,12 @@ const SUBCOMMAND_FLAGS = {
     "allow-different-probe-cmd",
     "case",
     "granularity",
+    "implemented-by",
     "max-lines",
     "no-ui-impact",
     "pick-after",
     "pick-before",
+    "planned-by",
     "reviewed-by",
     "run-id",
     "scope",
@@ -1116,26 +1183,35 @@ const SUBCOMMAND_FLAGS = {
     "allow-partial-commits",
     "allow-private-unverified-assets",
     "base",
+    "clear-contributors",
     "clear-reviewers",
     "closes",
     "draft",
     "gh-bin",
+    "implemented-by",
+    "planned-by",
     "repo",
+    "reviewed-base",
     "reviewed-by",
+    "reviewed-head",
     "skip-push-check",
     "summary",
     "title",
   ]),
+  "quote-code": new Set(["clear", "lines", "note", "path", "ref", "run-id"]),
   record: new Set(["mode", "overlay", "phase", "run-id", "timeout-ms"]),
+  "record-review": new Set(["by", "clear", "context", "parent", "run-id", "tree"]),
   stage: new Set(["files", "reset-index"]),
   verify: new Set([
     "allow-different-probe-cmd",
     "case",
     "granularity",
+    "implemented-by",
     "max-lines",
     "no-ui-impact",
     "pick-after",
     "pick-before",
+    "planned-by",
     "reviewed-by",
     "run-id",
     "scope",
@@ -1148,7 +1224,14 @@ const SUBCOMMAND_FLAGS = {
 
 function parseFlags(argv, subcommand = null) {
   const flags = {};
-  const multi = { files: [], overlay: [], "reviewed-by": [] };
+  const multi = {
+    files: [],
+    "implemented-by": [],
+    overlay: [],
+    "planned-by": [],
+    "reviewed-by": [],
+  };
+  const multiKeys = new Set(["files", "implemented-by", "overlay", "planned-by", "reviewed-by"]);
   const boolFlags = new Set([
     "reset-index",
     "help",
@@ -1158,6 +1241,8 @@ function parseFlags(argv, subcommand = null) {
     "allow-partial-commits",
     "allow-private-unverified-assets",
     "skip-push-check",
+    "clear",
+    "clear-contributors",
     "clear-reviewers",
     "allow-different-probe-cmd",
   ]);
@@ -1195,7 +1280,7 @@ function parseFlags(argv, subcommand = null) {
       const key = arg.slice(2, eqIdx);
       const val = arg.slice(eqIdx + 1);
       checkAllowedKey(key);
-      if (key === "files" || key === "overlay" || key === "reviewed-by") {
+      if (multiKeys.has(key)) {
         multi[key].push(val);
       } else if (boolFlags.has(key)) {
         if (val !== "true" && val !== "false") {
@@ -1207,7 +1292,7 @@ function parseFlags(argv, subcommand = null) {
       }
       continue;
     }
-    if (arg === "--files" || arg === "--overlay" || arg === "--reviewed-by") {
+    if (arg.startsWith("--") && multiKeys.has(arg.slice(2))) {
       const key = arg.slice(2);
       checkAllowedKey(key);
       const startLen = multi[key].length;
@@ -1244,11 +1329,13 @@ Subcommands:
   stage       --files <relpath...> [--reset-index]
   init        [--case "<acceptance condition>"] [--mode snapshot|workspace] [--run-id <id>]
   record      --phase before|after [--overlay <test-relpath...>] [--mode snapshot|workspace] [--timeout-ms <n>] [--run-id <id>] -- <exe> [args...]
-  attach-ui   [--before <imgPath>] --after <imgPath> --route <route> --viewport <WxH> [--theme <t>] [--notes "<text>"] [--new-surface-reason "<text>"] [--run-id <id>]
-  verify      --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--reviewed-by "<model> via <harness>"...] [--run-id <id>]
-  commit      --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--reviewed-by "<model> via <harness>"...] [--run-id <id>]
-  publish-pr  [--base <branch>] [--repo <[host/]owner/repo>] [--title "<title>"] [--summary "<text>"] [--reviewed-by "<model> via <harness>"...] [--clear-reviewers] [--closes <n>] [--draft] [--allow-custom-origin] [--allow-private-unverified-assets] [--allow-partial-commits] [--skip-push-check] [--gh-bin <path>]
-  inspect     [<commit-oid>]
+  quote-code    --ref P|T --path <repo-relpath> --lines <N-M> [--note "<text>"] [--run-id <id>] | --clear [--run-id <id>]
+  record-review --by "<model> via <harness>" --tree <oid> --parent <oid|none> [--context separate_session] [--run-id <id>] | --clear [--run-id <id>]
+  attach-ui     [--before <mediaPath>] --after <mediaPath> --route <route> --viewport <WxH> [--theme <t>] [--notes "<text>"] [--new-surface-reason "<text>"] [--run-id <id>]
+  verify        --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--run-id <id>]
+  commit        --type <feat|fix|refactor|perf|ui|docs|test|chore> [--scope <s>] --title <t> --why <w> [--why-file <p>] [--case <c>] [--granularity <g>] [--pick-before <re>] [--pick-after <re>] [--max-lines <n>] [--allow-different-probe-cmd] [--no-ui-impact "<reason>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--run-id <id>]
+  publish-pr    [--base <branch>] [--repo <[host/]owner/repo>] [--title "<title>"] [--summary "<text>"] [--planned-by "<m> via <h>"...] [--implemented-by "<m> via <h>"...] [--reviewed-by "<m> via <h>"...] [--reviewed-base <oid> --reviewed-head <oid>] [--clear-reviewers|--clear-contributors] [--closes <n>] [--draft] [--allow-custom-origin] [--allow-private-unverified-assets] [--allow-partial-commits] [--skip-push-check] [--gh-bin <path>]
+  inspect       [<commit-oid> | --run [--run-id <id>]]
 `);
 }
 
@@ -1317,13 +1404,110 @@ function isTrustedHostedAssetUrl(rawUrl, effectiveHost = "github.com") {
   return false;
 }
 
+function mapOutsideCodeFences(markdown, transformLine) {
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let activeFenceChar = null;
+  let activeFenceLen = 0;
+  for (const line of lines) {
+    const m = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (m) {
+      const marker = m[1];
+      if (!activeFenceChar) {
+        activeFenceChar = marker[0];
+        activeFenceLen = marker.length;
+        out.push(line);
+        continue;
+      }
+      if (
+        marker[0] === activeFenceChar &&
+        marker.length >= activeFenceLen &&
+        /^\s*(?:`{3,}|~{3,})\s*$/.test(line)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+        out.push(line);
+        continue;
+      }
+    }
+    out.push(activeFenceChar ? line : transformLine(line));
+  }
+  return out.join("\n");
+}
+
+function stripFencedCodeBlocks(markdown) {
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let activeFenceChar = null;
+  let activeFenceLen = 0;
+  for (const line of lines) {
+    const m = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (m) {
+      const marker = m[1];
+      if (!activeFenceChar) {
+        activeFenceChar = marker[0];
+        activeFenceLen = marker.length;
+        out.push("");
+        continue;
+      }
+      if (
+        marker[0] === activeFenceChar &&
+        marker.length >= activeFenceLen &&
+        /^\s*(?:`{3,}|~{3,})\s*$/.test(line)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+        out.push("");
+        continue;
+      }
+    }
+    out.push(activeFenceChar ? "" : line);
+  }
+  return out.join("\n");
+}
+
+function encodeCanonicalTrailerValue(rawStr) {
+  const bytes = Buffer.from(String(rawStr ?? ""), "utf8");
+  let out = "";
+  for (const b of bytes) {
+    const unreserved =
+      (b >= 0x41 && b <= 0x5a) ||
+      (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x30 && b <= 0x39) ||
+      b === 0x2d ||
+      b === 0x2e ||
+      b === 0x5f ||
+      b === 0x7e;
+    out += unreserved ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+function normalizeV3MediaFormat(rawFmt) {
+  const f = String(rawFmt || "").toLowerCase();
+  if (f === "jpg") return "jpeg";
+  return f;
+}
+
+function formatV3UiEvidenceTrailer(uiCanonical) {
+  const routeEnc = encodeCanonicalTrailerValue(uiCanonical.route);
+  const bRef = uiCanonical.before
+    ? `${uiCanonical.before.kind}/${uiCanonical.before.format}@sha256:${uiCanonical.before.sha256.slice(0, 16)}`
+    : "none";
+  const aRef = `${uiCanonical.after.kind}/${uiCanonical.after.format}@sha256:${uiCanonical.after.sha256.slice(0, 16)}`;
+  return `UI-Evidence: route=${routeEnc} viewport=${uiCanonical.viewport} before=${bRef} after=${aRef}`;
+}
+
 function parseExistingHostedUiUrls(existingBody, effectiveHost = "github.com") {
   const map = new Map();
   const parsed = extractSingleReportBlock(existingBody);
   if (!parsed) return map;
+  const nonFencedInner = stripFencedCodeBlocks(parsed.inner);
   const seenSlots = new Set();
+
+  // 1. Image slots: ![evc-<sha8>-<before|after>-<sha12>](<url>)
   const anySlotRe = /!\[(evc-[0-9a-f]{8}-(?:before|after)-[0-9a-f]{12})\]\(([^)\s]+)\)/g;
-  for (const m of parsed.inner.matchAll(anySlotRe)) {
+  for (const m of nonFencedInner.matchAll(anySlotRe)) {
     const [, altTag, candidateUrl] = m;
     if (seenSlots.has(altTag)) {
       throw new Error(
@@ -1335,6 +1519,66 @@ function parseExistingHostedUiUrls(existingBody, effectiveHost = "github.com") {
       map.set(altTag, candidateUrl);
     }
   }
+
+  // 2. Video comment slots: <!-- evc:media:<full-oid>:<before|after>:begin --> ... <!-- evc:media:<full-oid>:<before|after>:end -->
+  const markerRe = /<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->/g;
+  const markers = [...nonFencedInner.matchAll(markerRe)];
+  let openSlot = null;
+  for (const m of markers) {
+    const slotKey = `evc:media:${m[1]}:${m[2]}`;
+    const edge = m[3];
+    if (edge === "begin") {
+      if (openSlot !== null) {
+        throw new Error(
+          `Corrupted PR report block: nested or unclosed video media slot "${openSlot.slotKey}".`,
+        );
+      }
+      if (seenSlots.has(slotKey)) {
+        throw new Error(
+          `Corrupted or spoofed PR report block: duplicate video media slot "${slotKey}" detected.`,
+        );
+      }
+      seenSlots.add(slotKey);
+      openSlot = { contentStart: m.index + m[0].length, slotKey };
+    } else {
+      if (!openSlot || openSlot.slotKey !== slotKey) {
+        throw new Error(
+          `Corrupted PR report block: mismatched video media slot end marker "${slotKey}".`,
+        );
+      }
+      const slotBody = nonFencedInner.slice(openSlot.contentStart, m.index);
+      const urls = [...slotBody.matchAll(/https:\/\/[^\s<>()]+/g)].map((u) => u[0]);
+      if (urls.length > 1) {
+        throw new Error(
+          `Corrupted or spoofed PR report block: extra URL inside video media slot "${slotKey}".`,
+        );
+      }
+      if (urls.length === 1) {
+        const candidateUrl = urls[0];
+        const onOwnLine = slotBody
+          .split(/\r?\n/)
+          .some((line) => line.trim() === candidateUrl);
+        if (!onOwnLine) {
+          throw new Error(
+            `Corrupted PR report block: hosted video URL in "${slotKey}" must occupy its own standalone line.`,
+          );
+        }
+        if (!isTrustedHostedAssetUrl(candidateUrl, effectiveHost)) {
+          throw new Error(
+            `Corrupted or spoofed PR report block: untrusted hosted video URL inside "${slotKey}".`,
+          );
+        }
+        map.set(slotKey, candidateUrl);
+      }
+      openSlot = null;
+    }
+  }
+  if (openSlot !== null) {
+    throw new Error(
+      `Corrupted PR report block: unclosed video media slot "${openSlot.slotKey}".`,
+    );
+  }
+
   return map;
 }
 
@@ -1355,11 +1599,12 @@ function resolveAssetFetchFn(explicitFetchFn) {
         return { headers: new Map(), status: 404 };
       }
       const bytes = fs.readFileSync(entry);
+      const ctype = entry.toLowerCase().endsWith(".mp4") ? "video/mp4" : "image/png";
       return {
         arrayBuffer: async () => bytes,
         headers: new Map([
           ["content-length", String(bytes.length)],
-          ["content-type", "image/png"],
+          ["content-type", ctype],
         ]),
         status: 200,
       };
@@ -1371,13 +1616,22 @@ function resolveAssetFetchFn(explicitFetchFn) {
 export async function verifyHostedAssetBytes(
   assetUrl,
   expectedSha256,
-  { fetchFn = null, allowPrivateUnverifiedAssets = false, effectiveHost = "github.com" } = {},
+  {
+    fetchFn = null,
+    allowPrivateUnverifiedAssets = false,
+    effectiveHost = "github.com",
+    mediaKind = "image",
+    expectedByteLength = null,
+  } = {},
 ) {
   const activeFetch = resolveAssetFetchFn(fetchFn);
   const urlStr = String(assetUrl || "");
+  const mediaLabel = mediaKind === "video" ? "video" : "screenshot";
   if (!isTrustedHostedAssetUrl(urlStr, effectiveHost)) {
-    throw new Error("Untrusted hosted screenshot URL format.");
+    throw new Error(`Untrusted hosted ${mediaLabel} URL format.`);
   }
+  const acceptHeader =
+    mediaKind === "video" ? "video/mp4, application/octet-stream, */*" : "image/*";
   let currentUrl = urlStr;
   let res = null;
   for (let hop = 0; ; hop++) {
@@ -1385,27 +1639,27 @@ export async function verifyHostedAssetBytes(
     try {
       parsedUrl = new URL(currentUrl);
     } catch {
-      throw new Error("Malformed hosted screenshot URL during verification.");
+      throw new Error(`Malformed hosted ${mediaLabel} URL during verification.`);
     }
     const hostOk =
       ALLOWED_ASSET_FETCH_HOST_RE.test(parsedUrl.hostname) ||
       (effectiveHost && parsedUrl.hostname.toLowerCase() === effectiveHost.toLowerCase());
     if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || !hostOk) {
       throw new Error(
-        `Refusing to fetch screenshot from untrusted host "${parsedUrl.hostname}".`,
+        `Refusing to fetch ${mediaLabel} from untrusted host "${parsedUrl.hostname}".`,
       );
     }
     res = await activeFetch(currentUrl, {
-      headers: { Accept: "image/*" },
+      headers: { Accept: acceptHeader },
       redirect: "manual",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(20000),
     });
     if (res.status >= 300 && res.status < 400) {
       if (hop >= 5) {
-        throw new Error("Hosted screenshot verification exceeded maximum redirect hops.");
+        throw new Error(`Hosted ${mediaLabel} verification exceeded maximum redirect hops.`);
       }
       const loc = res.headers?.get?.("location");
-      if (!loc) throw new Error("Hosted screenshot redirect missing Location header.");
+      if (!loc) throw new Error(`Hosted ${mediaLabel} redirect missing Location header.`);
       currentUrl = new URL(loc, currentUrl).toString();
       continue;
     }
@@ -1419,15 +1673,21 @@ export async function verifyHostedAssetBytes(
   ) {
     return { verifiedBytes: false };
   }
-  if (isCookieGatedHtml || res.status !== 200) {
+  if (res.status === 206) {
     throw new Error(
-      `Failed to fetch hosted screenshot for SHA-256 verification (${isCookieGatedHtml ? "received HTML login gate" : `HTTP ${res.status}`}); pass --allow-private-unverified-assets if publishing to a private repository with cookie-gated attachments.`,
+      `Refusing HTTP 206 Partial Content as complete-file byte verification for hosted ${mediaLabel}.`,
     );
   }
-  const maxBytes = 64 * 1024 * 1024;
+  if (isCookieGatedHtml || res.status !== 200) {
+    throw new Error(
+      `Failed to fetch hosted ${mediaLabel} for SHA-256 verification (${isCookieGatedHtml ? "received HTML login gate" : `HTTP ${res.status}`}); pass --allow-private-unverified-assets if publishing to a private repository with cookie-gated attachments.`,
+    );
+  }
+  const maxBytes = mediaKind === "video" ? MAX_MP4_BYTES : MAX_IMAGE_BYTES;
+  const maxLabel = mediaKind === "video" ? `${MAX_MP4_BYTES}-byte` : "64 MiB";
   const declaredLen = Number(res.headers?.get?.("content-length") || 0);
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+    throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
   }
   let buf;
   if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
@@ -1437,7 +1697,7 @@ export async function verifyHostedAssetBytes(
       const b = Buffer.from(chunk);
       total += b.length;
       if (total > maxBytes) {
-        throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+        throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
       }
       chunks.push(b);
     }
@@ -1446,16 +1706,21 @@ export async function verifyHostedAssetBytes(
     const ab = await res.arrayBuffer();
     buf = Buffer.from(ab);
     if (buf.length > maxBytes) {
-      throw new Error("Hosted screenshot exceeds 64 MiB limit.");
+      throw new Error(`Hosted ${mediaLabel} exceeds ${maxLabel} limit.`);
     }
+  }
+  if (expectedByteLength !== null && buf.length !== expectedByteLength) {
+    throw new Error(
+      `Hosted ${mediaLabel} byte length mismatch (expected ${expectedByteLength}, got ${buf.length}).`,
+    );
   }
   const actualSha = sha256Hex(buf);
   if (actualSha !== expectedSha256) {
     throw new Error(
-      `Hosted screenshot SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)}).`,
+      `Hosted ${mediaLabel} SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)}).`,
     );
   }
-  return { verifiedBytes: true };
+  return { byteLength: buf.length, verifiedBytes: true };
 }
 
 function loadTrustedUploadReceipts(commonDir, effectiveHost = "github.com") {
@@ -1610,64 +1875,11 @@ function invokeGhCli(cwd, ghArgs, ghOverride, ghHost = "github.com") {
   return res;
 }
 
-function loadLocalPrReviewers(commonDir, repoSlug, baseBranch, headOid) {
-  if (!/^[0-9a-f]{40,64}$/.test(headOid)) return [];
-  const prStateFile = path.join(commonDir, "proof-commit", "pr", `${headOid}.json`);
-  if (!fs.existsSync(prStateFile)) return [];
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(prStateFile, "utf8"));
-  } catch {
-    throw new Error(
-      `Corrupted local PR reviewer state at ${prStateFile}; pass --clear-reviewers to reset.`,
-    );
-  }
-  if (data.head_oid !== headOid || !data.entries || typeof data.entries !== "object") {
-    throw new Error(`Corrupted local PR reviewer state at ${prStateFile}.`);
-  }
-  const slotKey = `${repoSlug.toLowerCase()}#${baseBranch}`;
-  return normalizeReviewers(data.entries[slotKey] || []);
-}
-
-function saveLocalPrReviewers(commonDir, repoSlug, baseBranch, headOid, reviewers) {
-  if (!/^[0-9a-f]{40,64}$/.test(headOid)) return;
-  const prDir = path.join(commonDir, "proof-commit", "pr");
-  const prStateFile = path.join(prDir, `${headOid}.json`);
-  let entries = {};
-  if (fs.existsSync(prStateFile)) {
-    try {
-      const existing = JSON.parse(fs.readFileSync(prStateFile, "utf8"));
-      if (existing && existing.head_oid === headOid && existing.entries && typeof existing.entries === "object") {
-        entries = { ...existing.entries };
-      }
-    } catch {
-      if (reviewers.length > 0) {
-        throw new Error(`Corrupted local PR reviewer state at ${prStateFile}; pass --clear-reviewers to reset.`);
-      }
-    }
-  }
-  const slotKey = `${repoSlug.toLowerCase()}#${baseBranch}`;
-  if (reviewers.length === 0) {
-    delete entries[slotKey];
-  } else {
-    entries[slotKey] = reviewers;
-  }
-  if (Object.keys(entries).length === 0) {
-    fs.rmSync(prStateFile, { force: true });
-    return;
-  }
-  fs.mkdirSync(prDir, { recursive: true });
-  writeFileAtomic(
-    prStateFile,
-    Buffer.from(`${JSON.stringify({ entries, head_oid: headOid }, null, 2)}\n`, "utf8"),
-  );
-}
-
 function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappingEvidenceId = null) {
   if (manifest.commit_oid !== oid) {
     throw new Error(`Bundle commit_oid (${manifest.commit_oid}) != ${oid}`);
   }
-  if (manifest.schema_version !== 1 && manifest.schema_version !== 2) {
+  if (manifest.schema_version !== 1 && manifest.schema_version !== 2 && manifest.schema_version !== 3) {
     throw new Error(
       `Unsupported bundle schema_version "${manifest.schema_version}" on ${oid.slice(0, 12)}; upgrade proof_commit.mjs.`,
     );
@@ -1705,50 +1917,136 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
     throw new Error(`Stored manifest.why on ${oid.slice(0, 12)} drifted from verified commit message.`);
   }
 
-  let normalizedManifestReviewers = [];
-  if (manifest.reviewers !== undefined) {
-    if (!Array.isArray(manifest.reviewers) || manifest.reviewers.length === 0) {
-      throw new Error(
-        `Stored manifest.reviewers on ${oid.slice(0, 12)} must be a non-empty array when present.`,
-      );
-    }
-    normalizedManifestReviewers = normalizeReviewers(manifest.reviewers);
-    if (canonicalJson(manifest.reviewers) !== canonicalJson(normalizedManifestReviewers)) {
-      throw new Error(
-        `Stored manifest.reviewers on ${oid.slice(0, 12)} is non-canonical (contains duplicates, extra keys, or unsorted entries).`,
-      );
-    }
-  }
+  const trimmedBody = bodyBlock.replace(/\r\n/g, "\n").trimEnd();
+  const lastBlankIdx = trimmedBody.lastIndexOf("\n\n");
+  const trailerBlock = lastBlankIdx >= 0 ? trimmedBody.slice(lastBlankIdx + 2) : trimmedBody;
+  const schemaTrailerMatches = [...trailerBlock.matchAll(/^Evidence-Schema:\s*(\S+)\s*$/gm)];
+  const codeQuoteTrailerMatches = [...trailerBlock.matchAll(/^Code-Quote:\s*(.+?)\s*$/gm)];
 
   const noUiImpactReason =
     manifest.no_ui_impact_reason !== undefined && manifest.no_ui_impact_reason !== null
       ? assertSingleLineStructuralField(manifest.no_ui_impact_reason, "manifest.no_ui_impact_reason", 200)
       : null;
 
-  const hasV2UiNotes = Boolean(manifest.ui && typeof manifest.ui.notes === "string" && manifest.ui.notes.length > 0);
-  const expectedSchemaVersion =
-    normalizedManifestReviewers.length > 0 || Boolean(noUiImpactReason) || hasV2UiNotes ? 2 : 1;
-  if (manifest.schema_version !== expectedSchemaVersion) {
-    throw new Error(
-      `Stored schema_version (${manifest.schema_version}) on ${oid.slice(0, 12)} disagrees with payload fields (expected ${expectedSchemaVersion}).`,
+  let canonicalPayload;
+  let expectedRevLines = [];
+  let expectedPlanLines = [];
+  let expectedImplLines = [];
+
+  if (manifest.schema_version === 3) {
+    if (schemaTrailerMatches.length !== 1 || schemaTrailerMatches[0][1] !== "3") {
+      throw new Error(
+        `Git commit ${oid.slice(0, 12)} missing, duplicated, or mismatched Evidence-Schema: 3 trailer.`,
+      );
+    }
+    if (manifest.reviewers !== undefined) {
+      throw new Error(
+        `Stored v3 manifest on ${oid.slice(0, 12)} must not contain legacy top-level reviewers field.`,
+      );
+    }
+    canonicalPayload = {
+      after: manifest.after,
+      before: manifest.before,
+      case_name: manifest.case_name,
+      ...(manifest.contributors !== undefined ? { contributors: manifest.contributors } : {}),
+      ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
+      overlay: manifest.overlay || [],
+      parent_oid: manifest.parent_oid,
+      schema_version: 3,
+      scope: manifest.scope ?? null,
+      ...(manifest.source_quotes !== undefined ? { source_quotes: manifest.source_quotes } : {}),
+      tree_oid: manifest.tree_oid,
+      type: manifest.type,
+      ui: manifest.ui ?? null,
+      verification_mode: manifest.verification_mode,
+    };
+    validateV3Payload(canonicalPayload);
+
+    const expectedQuoteTrailers = (manifest.source_quotes || []).map(formatCodeQuoteTrailer);
+    const actualQuoteTrailers = codeQuoteTrailerMatches.map((m) => `Code-Quote: ${m[1]}`);
+    if (
+      actualQuoteTrailers.length !== expectedQuoteTrailers.length ||
+      actualQuoteTrailers.some((line, idx) => line !== expectedQuoteTrailers[idx])
+    ) {
+      throw new Error(
+        `Git commit ${oid.slice(0, 12)} Code-Quote trailers disagree with verified manifest source_quotes.`,
+      );
+    }
+    for (const m of codeQuoteTrailerMatches) {
+      parseCodeQuoteTrailer(m[1]);
+    }
+    if (manifest.source_quotes && manifest.source_quotes.length > 0) {
+      revalidateSourceQuotes({
+        parentOid: manifest.parent_oid,
+        quotes: manifest.source_quotes,
+        repoRoot,
+        scanPrivacyFn: scanPublicTextPrivacy,
+        treeOid: manifest.tree_oid,
+      });
+    }
+
+    expectedPlanLines = (manifest.contributors?.planning || []).map(
+      (c) => `AI-Planned-By: ${c.model} via ${c.harness}`,
     );
+    expectedImplLines = (manifest.contributors?.implementation || []).map(
+      (c) => `AI-Implemented-By: ${c.model} via ${c.harness}`,
+    );
+    expectedRevLines = (manifest.contributors?.review || []).map(formatReviewerTrailer);
+  } else {
+    if (schemaTrailerMatches.length > 0) {
+      throw new Error(
+        `Git commit ${oid.slice(0, 12)} declares Evidence-Schema trailer on legacy v${manifest.schema_version} manifest.`,
+      );
+    }
+    if (codeQuoteTrailerMatches.length > 0) {
+      throw new Error(
+        `Git commit ${oid.slice(0, 12)} declares v3-only Code-Quote trailers without Evidence-Schema: 3.`,
+      );
+    }
+    let normalizedManifestReviewers = [];
+    if (manifest.reviewers !== undefined) {
+      if (!Array.isArray(manifest.reviewers) || manifest.reviewers.length === 0) {
+        throw new Error(
+          `Stored manifest.reviewers on ${oid.slice(0, 12)} must be a non-empty array when present.`,
+        );
+      }
+      normalizedManifestReviewers = normalizeReviewers(manifest.reviewers);
+      if (canonicalJson(manifest.reviewers) !== canonicalJson(normalizedManifestReviewers)) {
+        throw new Error(
+          `Stored manifest.reviewers on ${oid.slice(0, 12)} is non-canonical (contains duplicates, extra keys, or unsorted entries).`,
+        );
+      }
+    }
+
+    const hasV2UiNotes = Boolean(
+      manifest.ui && typeof manifest.ui.notes === "string" && manifest.ui.notes.length > 0,
+    );
+    const expectedSchemaVersion =
+      normalizedManifestReviewers.length > 0 || Boolean(noUiImpactReason) || hasV2UiNotes ? 2 : 1;
+    if (manifest.schema_version !== expectedSchemaVersion) {
+      throw new Error(
+        `Stored schema_version (${manifest.schema_version}) on ${oid.slice(0, 12)} disagrees with payload fields (expected ${expectedSchemaVersion}).`,
+      );
+    }
+
+    canonicalPayload = {
+      after: manifest.after,
+      before: manifest.before,
+      case_name: manifest.case_name,
+      ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
+      overlay: manifest.overlay || [],
+      parent_oid: manifest.parent_oid,
+      ...(normalizedManifestReviewers.length > 0 ? { reviewers: normalizedManifestReviewers } : {}),
+      schema_version: manifest.schema_version,
+      scope: manifest.scope ?? null,
+      tree_oid: manifest.tree_oid,
+      type: manifest.type,
+      ui: manifest.ui ?? null,
+      verification_mode: manifest.verification_mode,
+    };
+    expectedRevLines = normalizedManifestReviewers.map(formatReviewerTrailer);
   }
 
-  const canonicalPayload = {
-    after: manifest.after,
-    before: manifest.before,
-    case_name: manifest.case_name,
-    ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
-    overlay: manifest.overlay || [],
-    parent_oid: manifest.parent_oid,
-    ...(normalizedManifestReviewers.length > 0 ? { reviewers: normalizedManifestReviewers } : {}),
-    schema_version: manifest.schema_version,
-    scope: manifest.scope ?? null,
-    tree_oid: manifest.tree_oid,
-    type: manifest.type,
-    ui: manifest.ui ?? null,
-    verification_mode: manifest.verification_mode,
-  };
   const recomputedId = computeEvidenceId(canonicalPayload);
   if (recomputedId !== manifest.evidence_id) {
     throw new Error(
@@ -1767,10 +2065,31 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
       `Git commit ${oid.slice(0, 12)} Evidence-ID trailer missing, duplicated, or mismatched with recomputed digest.`,
     );
   }
+  const gitPlanLines = [...trailerBlock.matchAll(/^AI-Planned-By:\s*(.+?)\s*$/gm)].map(
+    (m) => `AI-Planned-By: ${m[1]}`,
+  );
+  if (
+    gitPlanLines.length !== expectedPlanLines.length ||
+    gitPlanLines.some((line, idx) => line !== expectedPlanLines[idx])
+  ) {
+    throw new Error(
+      `Git commit ${oid.slice(0, 12)} AI-Planned-By trailers disagree with verified manifest contributors.`,
+    );
+  }
+  const gitImplLines = [...trailerBlock.matchAll(/^AI-Implemented-By:\s*(.+?)\s*$/gm)].map(
+    (m) => `AI-Implemented-By: ${m[1]}`,
+  );
+  if (
+    gitImplLines.length !== expectedImplLines.length ||
+    gitImplLines.some((line, idx) => line !== expectedImplLines[idx])
+  ) {
+    throw new Error(
+      `Git commit ${oid.slice(0, 12)} AI-Implemented-By trailers disagree with verified manifest contributors.`,
+    );
+  }
   const gitRevLines = [...bodyBlock.matchAll(/^AI-Reviewed-By:\s*(.+?)\s*$/gm)].map(
     (m) => `AI-Reviewed-By: ${m[1]}`,
   );
-  const expectedRevLines = normalizedManifestReviewers.map(formatReviewerTrailer);
   if (
     gitRevLines.length !== expectedRevLines.length ||
     gitRevLines.some((line, idx) => line !== expectedRevLines[idx])
@@ -1817,18 +2136,26 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
   if (hasCanonicalUi) {
     const cu = manifest.ui;
     const ud = manifest.ui_details;
+    const expectedAfterSha = manifest.schema_version >= 3 ? cu.after?.sha256 ?? null : cu.after_sha256 ?? null;
+    const expectedBeforeSha = manifest.schema_version >= 3 ? cu.before?.sha256 ?? null : cu.before_sha256 ?? null;
     if (
       ud.route !== cu.route ||
       ud.viewport !== cu.viewport ||
       ud.theme !== cu.theme ||
       (ud.new_surface_reason ?? null) !== (cu.new_surface_reason ?? null) ||
-      (ud.after?.sha256 ?? null) !== (cu.after_sha256 ?? null) ||
-      (ud.before?.sha256 ?? null) !== (cu.before_sha256 ?? null) ||
+      (ud.after?.sha256 ?? null) !== expectedAfterSha ||
+      (ud.before?.sha256 ?? null) !== expectedBeforeSha ||
       (manifest.schema_version >= 2 && (ud.notes || "") !== (cu.notes || ""))
     ) {
       throw new Error(
         `Stored ui_details on ${oid.slice(0, 12)} drifted from canonical hashed ui payload.`,
       );
+    }
+    if (manifest.schema_version >= 3) {
+      const expectedUiLine = formatV3UiEvidenceTrailer(cu);
+      if (!bodyBlock.split(/\r?\n/).includes(expectedUiLine)) {
+        throw new Error(`Git commit ${oid.slice(0, 12)} missing expected v3 UI-Evidence trailer.`);
+      }
     }
     if (ud.notes) {
       if (manifest.schema_version >= 2) {
@@ -1839,35 +2166,109 @@ function reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, expectedMappin
     for (const kind of ["before", "after"]) {
       const meta = ud[kind];
       if (!meta) continue;
-      if (!ALLOWED_UI_EXTS.has(meta.ext)) {
-        throw new Error(`Invalid stored UI screenshot extension "${meta.ext}" on ${oid.slice(0, 12)}.`);
+      const isVideo = manifest.schema_version >= 3 && cu[kind]?.kind === "video";
+      if (manifest.schema_version >= 3) {
+        const canonicalSlot = cu[kind];
+        if (!canonicalSlot) {
+          throw new Error(`Stored ui_details.${kind} present without canonical v3 ui.${kind} on ${oid.slice(0, 12)}.`);
+        }
+        const metaKind = meta.kind || (meta.ext === "mp4" ? "video" : "image");
+        const metaFormat = normalizeV3MediaFormat(meta.format || meta.ext);
+        const expectedExt = canonicalSlot.format === "jpeg" ? "jpg" : canonicalSlot.format;
+        if (metaKind !== canonicalSlot.kind || metaFormat !== canonicalSlot.format || meta.ext !== expectedExt) {
+          throw new Error(
+            `Stored ui_details.${kind} media metadata (${metaKind}/${metaFormat}/.${meta.ext}) drifted from canonical v3 ui.${kind} (${canonicalSlot.kind}/${canonicalSlot.format}) on ${oid.slice(0, 12)}.`,
+          );
+        }
+      } else if (!ALLOWED_IMAGE_EXTS.has(meta.ext)) {
+        throw new Error(`Invalid stored UI screenshot extension "${meta.ext}" on v${manifest.schema_version} commit ${oid.slice(0, 12)}.`);
       }
-      const imgPath = path.join(bundleDir, "ui", `${kind}.${meta.ext}`);
-      if (!fs.existsSync(imgPath)) {
-        throw new Error(`Missing stored UI screenshot ui/${kind}.${meta.ext} on ${oid.slice(0, 12)}.`);
+      const mediaPath = path.join(bundleDir, "ui", `${kind}.${meta.ext}`);
+      if (!fs.existsSync(mediaPath)) {
+        throw new Error(`Missing stored UI media ui/${kind}.${meta.ext} on ${oid.slice(0, 12)}.`);
       }
-      const bytes = fs.readFileSync(imgPath);
-      parseImageDimensions(bytes);
+      const bytes = fs.readFileSync(mediaPath);
+      if (isVideo) {
+        validateMp4Structure(bytes);
+      } else {
+        parseImageDimensions(bytes);
+      }
       if (sha256Hex(bytes) !== meta.sha256) {
-        throw new Error(`Stored UI ${kind} screenshot digest mismatch on ${oid.slice(0, 12)}.`);
+        throw new Error(`Stored UI ${kind} media digest mismatch on ${oid.slice(0, 12)}.`);
+      }
+      if (manifest.schema_version >= 3 && bytes.length !== cu[kind]?.size_bytes) {
+        throw new Error(`Stored UI ${kind} byte length mismatch on ${oid.slice(0, 12)}.`);
       }
     }
   }
 }
 
 function normalizeHostedUrlsForComparison(reportInner, expectedAltTags = []) {
-  let out = reportInner.replace(/\r\n/g, "\n");
-  for (const altTag of expectedAltTags) {
-    const escaped = altTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const slotRe = new RegExp(`!\\[(${escaped})\\]\\((?:https:\\/\\/[^)\\s]+|\\.\\/[^)\\s]+)\\)`, "g");
-    out = out.replace(slotRe, "![$1](<HOSTED_ASSET>)");
-  }
-  return out.trim();
+  let activeVideoSlot = null;
+  const expectedVideoSet = new Set(expectedAltTags.filter((t) => t.startsWith("evc:media:")));
+  const expectedImgTags = expectedAltTags.filter((t) => !t.startsWith("evc:media:"));
+  return mapOutsideCodeFences(reportInner, (line) => {
+    const trimmed = line.trim();
+    const m = /^<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->$/.exec(trimmed);
+    if (m) {
+      const slotKey = `evc:media:${m[1]}:${m[2]}`;
+      if (m[3] === "begin" && expectedVideoSet.has(slotKey)) {
+        activeVideoSlot = slotKey;
+      } else if (m[3] === "end" && activeVideoSlot === slotKey) {
+        activeVideoSlot = null;
+      }
+      return line;
+    }
+    if (activeVideoSlot) {
+      if (
+        /^!\[recording\]\(\.\/evc-[0-9a-f]{8}-(?:before|after)-[0-9a-f]{12}\.mp4\)$/.test(trimmed) ||
+        /^https:\/\/[^\s<>()]+$/.test(trimmed)
+      ) {
+        return `<HOSTED_VIDEO_ASSET:${activeVideoSlot}>`;
+      }
+      return line;
+    }
+    let out = line;
+    for (const altTag of expectedImgTags) {
+      const escaped = altTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const slotRe = new RegExp(`!\\[(${escaped})\\]\\((?:https:\\/\\/[^)\\s]+|\\.\\/[^)\\s]+)\\)`, "g");
+      out = out.replace(slotRe, "![$1](<HOSTED_ASSET>)");
+    }
+    return out;
+  }).trim();
 }
 
 async function cmdPublishPr(argv) {
   const { flags, multi } = parseFlags(argv, "publish-pr");
-  const prExtraReviewers = normalizeReviewers(multi["reviewed-by"]);
+  if (flags["clear-reviewers"] && flags["clear-contributors"]) {
+    throw new Error("`--clear-reviewers` and `--clear-contributors` cannot be combined.");
+  }
+  const hasAnyAddContributorFlag =
+    multi["planned-by"].length > 0 ||
+    multi["implemented-by"].length > 0 ||
+    multi["reviewed-by"].length > 0 ||
+    flags["reviewed-base"] !== undefined ||
+    flags["reviewed-head"] !== undefined;
+  if ((flags["clear-reviewers"] || flags["clear-contributors"]) && hasAnyAddContributorFlag) {
+    throw new Error(
+      "Cannot combine `--clear-reviewers` or `--clear-contributors` with contributor add/target options in the same invocation.",
+    );
+  }
+  const hasReviewedBase = flags["reviewed-base"] !== undefined;
+  const hasReviewedHead = flags["reviewed-head"] !== undefined;
+  if (hasReviewedBase !== hasReviewedHead) {
+    throw new Error("`--reviewed-base` and `--reviewed-head` must be provided together.");
+  }
+  if (hasReviewedBase && multi["reviewed-by"].length === 0) {
+    throw new Error("`--reviewed-base` and `--reviewed-head` require at least one `--reviewed-by`.");
+  }
+  const prExtraPlanned = normalizeV3ContributorsRole(multi["planned-by"], "planning", parseReviewerSpec);
+  const prExtraImplemented = normalizeV3ContributorsRole(
+    multi["implemented-by"],
+    "implementation",
+    parseReviewerSpec,
+  );
+  const prExtraReviewers = normalizeV3ContributorsRole(multi["reviewed-by"], "review", parseReviewerSpec);
   const validatedExplicitTitle = flags.title
     ? assertSingleLineStructuralField(flags.title, "pr_title", 240)
     : null;
@@ -1994,7 +2395,7 @@ async function cmdPublishPr(argv) {
     }
     let mapping;
     try {
-      mapping = JSON.parse(fs.readFileSync(mapFile, "utf8"));
+      mapping = parseJsonRejectDuplicateKeys(fs.readFileSync(mapFile, "utf8"), `mapping:${oid.slice(0, 12)}`);
       assertValidEvidenceIdFormat(mapping.evidence_id, "mapping.evidence_id");
     } catch (err) {
       missingCommits.push(`${oid.slice(0, 12)} (${err.message})`);
@@ -2014,7 +2415,10 @@ async function cmdPublishPr(argv) {
     }
     let manifest;
     try {
-      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      manifest = parseJsonRejectDuplicateKeys(
+        fs.readFileSync(manifestPath, "utf8"),
+        `manifest:${oid.slice(0, 12)}`,
+      );
       reverifyStoredBundle(repoRoot, oid, bundleDir, manifest, mapping.evidence_id);
     } catch (err) {
       missingCommits.push(`${oid.slice(0, 12)} (${err.message})`);
@@ -2195,12 +2599,65 @@ async function cmdPublishPr(argv) {
       existingHosted.set(altTag, bodyUrl);
     }
   }
+  const effectiveBaseOid =
+    remoteBaseOid ||
+    git(repoRoot, ["rev-parse", "--verify", `${baseRangeRef}^{commit}`]).stdout.trim();
+  if (hasReviewedBase) {
+    const reqBase = assertGitOid(flags["reviewed-base"], "reviewed-base");
+    const reqHead = assertGitOid(flags["reviewed-head"], "reviewed-head");
+    if (reqBase !== effectiveBaseOid || reqHead !== headOid) {
+      throw new Error(
+        `STALE_PR_REVIEW_TARGET: declared review pair (${reqBase.slice(0, 12)}..${reqHead.slice(0, 12)}) does not match verified PR comparison (${effectiveBaseOid.slice(0, 12)}..${headOid.slice(0, 12)}).`,
+      );
+    }
+  }
+
   const qualifiedPrKeySlug = `${effectiveHost}/${repoSlug}`;
-  const priorLocalPrReviewers = flags["clear-reviewers"]
-    ? []
-    : loadLocalPrReviewers(commonDir, qualifiedPrKeySlug, baseBranch, headOid);
-  const branchReviewers = normalizeReviewers([...priorLocalPrReviewers, ...prExtraReviewers]);
-  saveLocalPrReviewers(commonDir, qualifiedPrKeySlug, baseBranch, headOid, branchReviewers);
+  const priorLocal = flags["clear-contributors"]
+    ? {
+        contributors: { implementation: [], planning: [], review: [] },
+      }
+    : loadLocalPrContributors(
+        commonDir,
+        qualifiedPrKeySlug,
+        baseBranch,
+        headOid,
+        effectiveBaseOid,
+        parseReviewerSpec,
+      );
+  const annotatedExtraReviewers = prExtraReviewers.map((r) =>
+    hasReviewedBase
+      ? { ...r, reviewed_base_oid: effectiveBaseOid, reviewed_head_oid: headOid }
+      : { harness: r.harness, model: r.model },
+  );
+  const mergeRoleIdempotent = (priorList, extraList, roleName) => {
+    const byKey = new Map();
+    for (const item of priorList) byKey.set(contributorIdentityKey(item), item);
+    for (const item of extraList) byKey.set(contributorIdentityKey(item), item);
+    return roleName === "review"
+      ? normalizePrReviewList([...byKey.values()], parseReviewerSpec)
+      : normalizeV3ContributorsRole([...byKey.values()], roleName, parseReviewerSpec);
+  };
+  const branchContributors = {
+    implementation: mergeRoleIdempotent(
+      priorLocal.contributors.implementation,
+      prExtraImplemented,
+      "implementation",
+    ),
+    planning: mergeRoleIdempotent(priorLocal.contributors.planning, prExtraPlanned, "planning"),
+    review: flags["clear-reviewers"]
+      ? []
+      : mergeRoleIdempotent(priorLocal.contributors.review, annotatedExtraReviewers, "review"),
+  };
+  saveLocalPrContributors(
+    commonDir,
+    qualifiedPrKeySlug,
+    baseBranch,
+    headOid,
+    effectiveBaseOid,
+    { contributors: branchContributors },
+    writeFileAtomic,
+  );
 
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "evcommit-pr-"));
 
@@ -2208,6 +2665,9 @@ async function cmdPublishPr(argv) {
     const pendingAttachments = [];
     const expectedUiAltTags = [];
     const expectedUiDigests = new Map();
+    const expectedUiMediaKinds = new Map();
+    const expectedUiMediaSizes = new Map();
+    const videoSlotLocalFiles = new Map();
     const sectionLines = [
       "## Verification Evidence (`evidence-commit`)",
       "",
@@ -2224,10 +2684,22 @@ async function cmdPublishPr(argv) {
     } else if (process.env.PROOF_COMMIT_MOCK_ASSET_MAP) {
       sectionLines.push("- **Asset byte check:** `MOCKED (PROOF_COMMIT_MOCK_ASSET_MAP)`");
     }
-    if (branchReviewers.length > 0) {
+    if (branchContributors.planning.length > 0) {
       sectionLines.push(
-        `- **Branch AI-Reviewed-By:** ${branchReviewers.map(formatReviewerMarkdown).join(", ")} _(self-attested)_`,
+        `- **Branch AI-Planned-By:** ${branchContributors.planning.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
       );
+    }
+    if (branchContributors.implementation.length > 0) {
+      sectionLines.push(
+        `- **Branch AI-Implemented-By:** ${branchContributors.implementation.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+      );
+    }
+    if (branchContributors.review.length > 0) {
+      const allSameUnbound = branchContributors.review.every((r) => !r.reviewed_base_oid);
+      const renderedReviews = allSameUnbound
+        ? `${branchContributors.review.map(formatContributorMarkdown).join(", ")} _(self-attested)_`
+        : branchContributors.review.map(formatBranchReviewMarkdown).join(", ");
+      sectionLines.push(`- **Branch AI-Reviewed-By:** ${renderedReviews}`);
     }
     if (missingCommits.length > 0) {
       sectionLines.push(
@@ -2238,7 +2710,12 @@ async function cmdPublishPr(argv) {
     for (const item of verifiedBundles) {
       const { bundleDir, manifest, oid, subject } = item;
       const shortSha = oid.slice(0, 8);
-      const commitReviewers = normalizeReviewers(manifest.reviewers || []);
+      const isV3 = manifest.schema_version >= 3;
+      const commitPlanners = isV3 ? manifest.contributors?.planning || [] : [];
+      const commitImplementers = isV3 ? manifest.contributors?.implementation || [] : [];
+      const commitReviewers = isV3
+        ? manifest.contributors?.review || []
+        : normalizeReviewers(manifest.reviewers || []);
       const oneLineSubject = collapseInlineWhitespace(subject);
       const oneLineWhy = collapseInlineWhitespace(manifest.why || "");
       const oneLineCase = collapseInlineWhitespace(manifest.case_name || "");
@@ -2249,10 +2726,48 @@ async function cmdPublishPr(argv) {
         `- **Case:** ${safeInlineCode(oneLineCase)}`,
         `- **Why:** ${safeInlineCode(oneLineWhy)}`,
       );
+      if (commitPlanners.length > 0) {
+        sectionLines.push(
+          `- **AI-Planned-By:** ${commitPlanners.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+        );
+      }
+      if (commitImplementers.length > 0) {
+        sectionLines.push(
+          `- **AI-Implemented-By:** ${commitImplementers.map(formatContributorMarkdown).join(", ")} _(self-attested)_`,
+        );
+      }
       if (commitReviewers.length > 0) {
         sectionLines.push(
-          `- **AI-Reviewed-By:** ${commitReviewers.map(formatReviewerMarkdown).join(", ")}`,
+          `- **AI-Reviewed-By:** ${commitReviewers.map((r) => formatCommitReviewMarkdown(r, isV3)).join(", ")}`,
         );
+      }
+
+      if (manifest.schema_version >= 3 && manifest.source_quotes?.length > 0) {
+        const quoteDisplays = revalidateSourceQuotes({
+          parentOid: manifest.parent_oid,
+          quotes: manifest.source_quotes,
+          repoRoot,
+          scanPrivacyFn: scanPublicTextPrivacy,
+          treeOid: manifest.tree_oid,
+        });
+        sectionLines.push("", "**Source Quotations** _(exact Git blob slices)_:");
+        for (let qi = 0; qi < manifest.source_quotes.length; qi++) {
+          const q = manifest.source_quotes[qi];
+          const displayCode = quoteDisplays[qi];
+          const targetCommit = q.ref === "P" ? manifest.parent_oid : oid;
+          const linkUrl = `https://${effectiveHost}/${repoSlug}/blob/${targetCommit}/${encodeCodeQuotePath(q.path)}#L${q.start_line}-L${q.end_line}`;
+          const label = `${q.ref}:${q.path}#L${q.start_line}-L${q.end_line}`;
+          const noteSuffix = q.note ? ` — ${safeInlineCode(collapseInlineWhitespace(q.note))}` : "";
+          const fence = safeFenceForText(displayCode);
+          const lang = guessCodeFenceLang(q.path);
+          sectionLines.push(
+            "",
+            `- [${safeInlineCode(label)}](${linkUrl}) (\`blob:${q.blob_oid.slice(0, 12)}\`, \`sha256:${q.sha256.slice(0, 12)}\`)${noteSuffix}`,
+            `${fence}${lang}`,
+            displayCode,
+            fence,
+          );
+        }
       }
 
       if (manifest.before) {
@@ -2281,35 +2796,98 @@ async function cmdPublishPr(argv) {
 
       if (manifest.ui_details) {
         const ui = manifest.ui_details;
-        const resolveSlotRef = (kind, metaObj) => {
-          if (!metaObj) return "_N/A (new surface)_";
-          const altTag = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}`;
-          expectedUiAltTags.push(altTag);
-          expectedUiDigests.set(altTag, metaObj.sha256);
-          if (existingHosted.has(altTag)) {
-            return `![${altTag}](${existingHosted.get(altTag)})`;
-          }
-          const srcImg = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
-          const bytes = fs.readFileSync(srcImg);
-          const fileName = `${altTag}.${metaObj.ext}`;
-          fs.writeFileSync(path.join(stageDir, fileName), bytes);
-          pendingAttachments.push({ altTag, fileName });
-          return `![${altTag}](./${fileName})`;
-        };
+        const isVideoUi = manifest.schema_version >= 3 && manifest.ui?.after?.kind === "video";
 
-        const beforeCell = resolveSlotRef("before", ui.before);
-        const afterCell = resolveSlotRef("after", ui.after);
-        sectionLines.push(
-          "",
-          `**Visual Verification** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
-          "",
-          "| Before | After |",
-          "| :---: | :---: |",
-          `| ${beforeCell} | ${afterCell} |`,
-        );
-        if (manifest.ui?.notes) {
-          const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
-          sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+        if (isVideoUi) {
+          const resolveVideoSlot = (kind, metaObj) => {
+            const label = kind === "before" ? "Before" : "After";
+            if (!metaObj) {
+              return ["", `#### ${label}`, "", "_N/A (new surface)_"];
+            }
+            const slotKey = `evc:media:${oid}:${kind}`;
+            const fileName = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}.${metaObj.ext}`;
+            expectedUiAltTags.push(slotKey);
+            expectedUiDigests.set(slotKey, metaObj.sha256);
+            expectedUiMediaKinds.set(slotKey, "video");
+            const srcVideo = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
+            const bytes = fs.readFileSync(srcVideo);
+            expectedUiMediaSizes.set(slotKey, bytes.length);
+            videoSlotLocalFiles.set(slotKey, fileName);
+
+            let mediaLine;
+            if (existingHosted.has(slotKey)) {
+              mediaLine = existingHosted.get(slotKey);
+            } else {
+              fs.writeFileSync(path.join(stageDir, fileName), bytes);
+              pendingAttachments.push({ altTag: slotKey, fileName });
+              mediaLine = `![recording](./${fileName})`;
+            }
+            return [
+              "",
+              `<!-- evc:media:${oid}:${kind}:begin -->`,
+              `#### ${label}`,
+              "",
+              mediaLine,
+              "",
+              `<!-- evc:media:${oid}:${kind}:end -->`,
+            ];
+          };
+
+          sectionLines.push(
+            "",
+            `**Visual Verification — MP4 Video** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
+            ...resolveVideoSlot("before", ui.before),
+            ...resolveVideoSlot("after", ui.after),
+          );
+          if (ui.before && ui.after && ui.before.sha256 === ui.after.sha256) {
+            sectionLines.push(
+              "",
+              `- **Notice:** Before and After video bytes are identical (\`sha256:${ui.after.sha256.slice(0, 12)}\`).`,
+            );
+          }
+          if (manifest.ui?.notes) {
+            const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
+            sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+          }
+        } else {
+          const resolveSlotRef = (kind, metaObj) => {
+            if (!metaObj) return "_N/A (new surface)_";
+            const altTag = `evc-${shortSha}-${kind}-${metaObj.sha256.slice(0, 12)}`;
+            expectedUiAltTags.push(altTag);
+            expectedUiDigests.set(altTag, metaObj.sha256);
+            expectedUiMediaKinds.set(altTag, "image");
+            const srcImg = path.join(bundleDir, "ui", `${kind}.${metaObj.ext}`);
+            const bytes = fs.readFileSync(srcImg);
+            expectedUiMediaSizes.set(altTag, bytes.length);
+            if (existingHosted.has(altTag)) {
+              return `![${altTag}](${existingHosted.get(altTag)})`;
+            }
+            const fileName = `${altTag}.${metaObj.ext}`;
+            fs.writeFileSync(path.join(stageDir, fileName), bytes);
+            pendingAttachments.push({ altTag, fileName });
+            return `![${altTag}](./${fileName})`;
+          };
+
+          const beforeCell = resolveSlotRef("before", ui.before);
+          const afterCell = resolveSlotRef("after", ui.after);
+          sectionLines.push(
+            "",
+            `**Visual Verification** (route ${safeInlineCode(collapseInlineWhitespace(ui.route))}, viewport ${safeInlineCode(collapseInlineWhitespace(ui.viewport))}, theme ${safeInlineCode(collapseInlineWhitespace(ui.theme))}):`,
+            "",
+            "| Before | After |",
+            "| :---: | :---: |",
+            `| ${beforeCell} | ${afterCell} |`,
+          );
+          if (ui.before && ui.after && ui.before.sha256 === ui.after.sha256) {
+            sectionLines.push(
+              "",
+              `- **Notice:** Before and After screenshot bytes are identical (\`sha256:${ui.after.sha256.slice(0, 12)}\`).`,
+            );
+          }
+          if (manifest.ui?.notes) {
+            const singleLineNote = collapseInlineWhitespace(manifest.ui.notes);
+            sectionLines.push("", `- **Inspection notes:** ${safeInlineCode(singleLineNote)}`);
+          }
         }
       }
     }
@@ -2332,15 +2910,42 @@ async function cmdPublishPr(argv) {
         : defaultGeneratedSummary;
 
     const applyTrustedUrlsToInner = (bodyUrlsMap) => {
-      let inner = expectedReportInner;
-      for (const [altTag, url] of bodyUrlsMap.entries()) {
-        if (trustedReceipts.get(receiptSlotKey(effectiveHost, repoSlug, altTag)) === url) {
-          inner = inner.replaceAll(`![${altTag}](./${altTag}.png)`, `![${altTag}](${url})`);
-          inner = inner.replaceAll(`![${altTag}](./${altTag}.jpg)`, `![${altTag}](${url})`);
-          inner = inner.replaceAll(`![${altTag}](./${altTag}.webp)`, `![${altTag}](${url})`);
+      let activeVideoSlot = null;
+      return mapOutsideCodeFences(expectedReportInner, (line) => {
+        const trimmed = line.trim();
+        const vm = /^<!--\s*evc:media:([0-9a-f]{40,64}):(before|after):(begin|end)\s*-->$/.exec(
+          trimmed,
+        );
+        if (vm) {
+          const slotKey = `evc:media:${vm[1]}:${vm[2]}`;
+          if (vm[3] === "begin") activeVideoSlot = slotKey;
+          else if (vm[3] === "end" && activeVideoSlot === slotKey) activeVideoSlot = null;
+          return line;
         }
-      }
-      return inner;
+        if (activeVideoSlot) {
+          const hosted = bodyUrlsMap.get(activeVideoSlot);
+          const localFile = videoSlotLocalFiles.get(activeVideoSlot);
+          if (
+            hosted &&
+            localFile &&
+            trustedReceipts.get(receiptSlotKey(effectiveHost, repoSlug, activeVideoSlot)) === hosted &&
+            trimmed === `![recording](./${localFile})`
+          ) {
+            return hosted;
+          }
+          return line;
+        }
+        let out = line;
+        for (const [altTag, url] of bodyUrlsMap.entries()) {
+          if (altTag.startsWith("evc:media:")) continue;
+          if (trustedReceipts.get(receiptSlotKey(effectiveHost, repoSlug, altTag)) === url) {
+            out = out.replaceAll(`![${altTag}](./${altTag}.png)`, `![${altTag}](${url})`);
+            out = out.replaceAll(`![${altTag}](./${altTag}.jpg)`, `![${altTag}](${url})`);
+            out = out.replaceAll(`![${altTag}](./${altTag}.webp)`, `![${altTag}](${url})`);
+          }
+        }
+        return out;
+      });
     };
 
     // Batch attachments in <= MAX_ATTACH_PER_CALL chunks from cwd=stageDir so ./<fileName> resolves on all gh >= 2.99+
@@ -2464,6 +3069,8 @@ async function cmdPublishPr(argv) {
             await verifyHostedAssetBytes(afterUrl, expectedUiDigests.get(item.altTag), {
               allowPrivateUnverifiedAssets: Boolean(flags["allow-private-unverified-assets"]),
               effectiveHost,
+              expectedByteLength: expectedUiMediaSizes.get(item.altTag) ?? null,
+              mediaKind: expectedUiMediaKinds.get(item.altTag) || "image",
             });
             trustedReceipts.set(receiptSlotKey(effectiveHost, repoSlug, item.altTag), afterUrl);
             recordedAny = true;
@@ -2491,12 +3098,13 @@ async function cmdPublishPr(argv) {
       );
     }
 
-    const residualLocal = [...remoteBlock.inner.matchAll(/!\[evc-[^\]]+\]\(\.\/[^)]+\)/g)].map(
-      (m) => m[0],
-    );
+    const strippedRemoteInner = stripFencedCodeBlocks(remoteBlock.inner);
+    const residualLocal = [
+      ...strippedRemoteInner.matchAll(/!\[(?:evc-[^\]]+|recording)\]\(\.\/evc-[^)]+\)/g),
+    ].map((m) => m[0]);
     if (residualLocal.length > 0) {
       throw new Error(
-        `PARTIAL_PUBLISH_INCOMPLETE: PR ${remotePr.url} exists, but ${residualLocal.length} image attachment(s) remain un-hosted (${residualLocal.join(", ")}). Re-run \`publish-pr\` to recover.`,
+        `PARTIAL_PUBLISH_INCOMPLETE: PR ${remotePr.url} exists, but ${residualLocal.length} media attachment(s) remain un-hosted (${residualLocal.join(", ")}). Re-run \`publish-pr\` to recover.`,
       );
     }
 
@@ -2516,6 +3124,8 @@ async function cmdPublishPr(argv) {
       await verifyHostedAssetBytes(remoteUrl, expectedUiDigests.get(altTag), {
         allowPrivateUnverifiedAssets: Boolean(flags["allow-private-unverified-assets"]),
         effectiveHost,
+        expectedByteLength: expectedUiMediaSizes.get(altTag) ?? null,
+        mediaKind: expectedUiMediaKinds.get(altTag) || "image",
       });
     }
 
@@ -2752,42 +3362,48 @@ async function cmdRecord(argv) {
       throw new Error("Staged index tree changed while verification command was running.");
     }
 
-    // Invalidate stale phase metadata before writing logs, then atomically persist logs + metadata
-    if (phase === "before") state.before = null;
-    else state.after = null;
-    saveRunState(statePath, state);
+    // Atomically lock active-run state.json for read-modify-write so concurrent quote-code/attach-ui cannot drop updates
+    withRunLockSync(runDir, () => {
+      const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (freshState.parent_oid !== parentOid || freshState.tree_oid !== currentTree) {
+        throw new Error("Active run frozen parent/tree changed while verification command was running.");
+      }
+      if (phase === "before") freshState.before = null;
+      else freshState.after = null;
+      saveRunState(statePath, freshState);
 
-    writeFileAtomic(path.join(runDir, `${phase}.stdout.log`), result.stdout);
-    writeFileAtomic(path.join(runDir, `${phase}.stderr.log`), result.stderr);
+      writeFileAtomic(path.join(runDir, `${phase}.stdout.log`), result.stdout);
+      writeFileAtomic(path.join(runDir, `${phase}.stderr.log`), result.stderr);
 
-    const displayCmd = formatDisplayCmd(cmdAfterDashDash);
-    const phaseRecord = {
-      argv_display: displayCmd,
-      duration_ms: result.durationMs,
-      exit_code: result.exitCode,
-      mode,
-      recorded_at: new Date().toISOString(),
-      signal: result.signal,
-      stderr_bytes: result.stderr.length,
-      stderr_sha256: sha256Hex(result.stderr),
-      stdout_bytes: result.stdout.length,
-      stdout_sha256: sha256Hex(result.stdout),
-    };
+      const displayCmd = formatDisplayCmd(cmdAfterDashDash);
+      const phaseRecord = {
+        argv_display: displayCmd,
+        duration_ms: result.durationMs,
+        exit_code: result.exitCode,
+        mode,
+        recorded_at: new Date().toISOString(),
+        signal: result.signal,
+        stderr_bytes: result.stderr.length,
+        stderr_sha256: sha256Hex(result.stderr),
+        stdout_bytes: result.stdout.length,
+        stdout_sha256: sha256Hex(result.stdout),
+      };
 
-    if (phase === "before") {
-      state.overlay = overlayRecords;
-      state.before = phaseRecord;
-    } else {
-      state.after = phaseRecord;
-    }
+      if (phase === "before") {
+        freshState.overlay = overlayRecords;
+        freshState.before = phaseRecord;
+      } else {
+        freshState.after = phaseRecord;
+      }
 
-    const modesUsed = new Set(
-      [state.before?.mode, state.after?.mode].filter(Boolean),
-    );
-    state.verification_mode =
-      modesUsed.size === 1 && modesUsed.has("snapshot") ? "snapshot" : "workspace";
+      const modesUsed = new Set(
+        [freshState.before?.mode, freshState.after?.mode].filter(Boolean),
+      );
+      freshState.verification_mode =
+        modesUsed.size === 1 && modesUsed.has("snapshot") ? "snapshot" : "workspace";
 
-    saveRunState(statePath, state);
+      saveRunState(statePath, freshState);
+    });
     process.stdout.write(
       `RECORD_OK phase=${phase} mode=${mode} exit=${result.exitCode} stdout_bytes=${result.stdout.length} stderr_bytes=${result.stderr.length}\n`,
     );
@@ -2819,58 +3435,265 @@ async function cmdAttachUi(argv) {
   }
 
   const { gitDir } = resolveRepoContext();
-  const { runDir, statePath, state } = loadRunState(gitDir, flags["run-id"]);
+  const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
   const uiDir = path.join(runDir, "ui");
-  fs.mkdirSync(uiDir, { recursive: true });
 
-  const afterBytes = fs.readFileSync(path.resolve(flags.after));
-  const afterInfo = parseImageDimensions(afterBytes);
+  const readBoundedMediaFile = (filePath) => {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      throw new Error(`Visual evidence path is not a regular file: ${filePath}`);
+    }
+    const isMp4Path = path.extname(filePath).toLowerCase() === ".mp4";
+    const cap = isMp4Path ? MAX_MP4_BYTES : MAX_IMAGE_BYTES;
+    if (stat.size > cap) {
+      throw new Error(
+        `Visual evidence file exceeds maximum size limit (${stat.size} > ${cap} bytes).`,
+      );
+    }
+    return fs.readFileSync(filePath);
+  };
+
+  const afterPathResolved = path.resolve(flags.after);
+  const afterBytes = readBoundedMediaFile(afterPathResolved);
+  const afterInfo = validateVisualMedia(afterBytes, afterPathResolved);
   const afterHash = sha256Hex(afterBytes);
-  const afterExt = afterInfo.format === "jpeg" ? "jpg" : afterInfo.format;
-  writeFileAtomic(path.join(uiDir, `after.${afterExt}`), afterBytes);
+  const afterExt = afterInfo.ext;
 
+  let beforeBytes = null;
   let beforeEntry = null;
   if (flags.before) {
-    const beforeBytes = fs.readFileSync(path.resolve(flags.before));
-    const beforeInfo = parseImageDimensions(beforeBytes);
+    const beforePathResolved = path.resolve(flags.before);
+    beforeBytes = readBoundedMediaFile(beforePathResolved);
+    const beforeInfo = validateVisualMedia(beforeBytes, beforePathResolved);
+    if (beforeInfo.kind !== afterInfo.kind) {
+      throw new Error(
+        `Mixed image/video UI pairs are disallowed (before=${beforeInfo.kind}, after=${afterInfo.kind}); attach matching images or matching MP4 videos.`,
+      );
+    }
     const beforeHash = sha256Hex(beforeBytes);
-    const beforeExt = beforeInfo.format === "jpeg" ? "jpg" : beforeInfo.format;
-    writeFileAtomic(path.join(uiDir, `before.${beforeExt}`), beforeBytes);
     beforeEntry = {
-      ext: beforeExt,
+      ext: beforeInfo.ext,
       format: beforeInfo.format,
       height: beforeInfo.height,
+      kind: beforeInfo.kind,
       sha256: beforeHash,
+      size_bytes: beforeBytes.length,
       width: beforeInfo.width,
     };
-  } else if (state.parent_oid && !flags["new-surface-reason"]) {
-    throw new Error(
-      "Existing repository commits with UI evidence require `--before <imgPath>` unless `--new-surface-reason` explains why no prior surface existed.",
-    );
   }
 
-  state.ui = {
-    after: {
-      ext: afterExt,
-      format: afterInfo.format,
-      height: afterInfo.height,
-      sha256: afterHash,
-      width: afterInfo.width,
-    },
-    before: beforeEntry,
-    new_surface_reason: cleanNewReason,
-    notes: cleanNotes,
-    route: cleanRoute,
-    theme: cleanTheme,
-    viewport: flags.viewport.toLowerCase(),
-  };
-  saveRunState(statePath, state);
+  let savedRoute = cleanRoute;
+  let savedViewport = flags.viewport.toLowerCase();
+  withRunLockSync(runDir, () => {
+    const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (!beforeEntry && freshState.parent_oid && !flags["new-surface-reason"]) {
+      throw new Error(
+        "Existing repository commits with UI evidence require `--before <mediaPath>` unless `--new-surface-reason` explains why no prior surface existed.",
+      );
+    }
+    fs.mkdirSync(uiDir, { recursive: true });
+    // Remove stale prior media files of different extensions before writing new slot bytes
+    for (const staleExt of ALLOWED_UI_EXTS) {
+      if (staleExt !== afterExt) fs.rmSync(path.join(uiDir, `after.${staleExt}`), { force: true });
+      if (!beforeEntry || staleExt !== beforeEntry.ext) {
+        fs.rmSync(path.join(uiDir, `before.${staleExt}`), { force: true });
+      }
+    }
+    writeFileAtomic(path.join(uiDir, `after.${afterExt}`), afterBytes);
+    if (beforeBytes && beforeEntry) {
+      writeFileAtomic(path.join(uiDir, `before.${beforeEntry.ext}`), beforeBytes);
+    }
+    freshState.ui = {
+      after: {
+        ext: afterExt,
+        format: afterInfo.format,
+        height: afterInfo.height,
+        kind: afterInfo.kind,
+        sha256: afterHash,
+        size_bytes: afterBytes.length,
+        width: afterInfo.width,
+      },
+      before: beforeEntry,
+      new_surface_reason: cleanNewReason,
+      notes: cleanNotes,
+      route: cleanRoute,
+      theme: cleanTheme,
+      viewport: savedViewport,
+    };
+    saveRunState(statePath, freshState);
+  });
   process.stdout.write(
-    `ATTACH_UI_OK route=${state.ui.route} viewport=${state.ui.viewport} after_sha256=${afterHash.slice(0, 12)}\n`,
+    `ATTACH_UI_OK kind=${afterInfo.kind} format=${afterInfo.format} route=${savedRoute} viewport=${savedViewport} after_sha256=${afterHash.slice(0, 12)}\n`,
   );
 }
 
-function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []) {
+async function cmdQuoteCode(argv) {
+  const { flags } = parseFlags(argv, "quote-code");
+  const { repoRoot, gitDir, parentOid } = resolveRepoContext();
+  const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
+  const liveTree = git(repoRoot, ["write-tree"]).stdout.trim();
+
+  if (flags.clear) {
+    if (
+      flags.ref !== undefined ||
+      flags.path !== undefined ||
+      flags.lines !== undefined ||
+      flags.note !== undefined
+    ) {
+      throw new Error("`quote-code --clear` cannot be combined with --ref, --path, --lines, or --note.");
+    }
+    withRunLockSync(runDir, () => {
+      const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (freshState.parent_oid !== parentOid) {
+        throw new Error(
+          `HEAD drifted since init (expected ${freshState.parent_oid}, got ${parentOid}). Re-run init.`,
+        );
+      }
+      if (freshState.tree_oid !== liveTree) {
+        throw new Error(
+          `Staged tree drifted since init (expected ${freshState.tree_oid.slice(0, 12)}, got ${liveTree.slice(0, 12)}). Re-run init.`,
+        );
+      }
+      freshState.source_quotes = [];
+      saveRunState(statePath, freshState);
+    });
+    process.stdout.write("QUOTE_CODE_CLEARED count=0\n");
+    return;
+  }
+
+  if (!flags.ref || !flags.path || !flags.lines) {
+    throw new Error("`quote-code` requires `--ref P|T --path <repo-relpath> --lines <N-M>` (or `--clear`).");
+  }
+  const ref = flags.ref;
+  if (ref !== "P" && ref !== "T") {
+    throw new Error(`Invalid --ref "${ref}": must be exactly "P" or "T".`);
+  }
+  if (ref === "P" && !parentOid) {
+    throw new Error("Cannot quote `--ref P` on an unborn root commit (`parent = null`).");
+  }
+  const { startLine, endLine } = parseLineRange(flags.lines);
+
+  let savedCount = 0;
+  let savedRecord = null;
+  withRunLockSync(runDir, () => {
+    const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (freshState.parent_oid !== parentOid) {
+      throw new Error(
+        `HEAD drifted since init (expected ${freshState.parent_oid}, got ${parentOid}). Re-run init.`,
+      );
+    }
+    if (freshState.tree_oid !== liveTree) {
+      throw new Error(
+        `Staged tree drifted since init (expected ${freshState.tree_oid.slice(0, 12)}, got ${liveTree.slice(0, 12)}). Re-run init.`,
+      );
+    }
+    const frozenOid = ref === "P" ? freshState.parent_oid : freshState.tree_oid;
+    const { record } = extractFrozenBlobQuote({
+      endLine,
+      frozenOid,
+      note: flags.note,
+      rawPath: flags.path,
+      ref,
+      repoRoot,
+      scanPrivacyFn: scanPublicTextPrivacy,
+      startLine,
+    });
+    const nextQuotes = [...(freshState.source_quotes || []), record];
+    assertSourceQuoteBudgets(nextQuotes);
+    freshState.source_quotes = nextQuotes;
+    saveRunState(statePath, freshState);
+    savedCount = nextQuotes.length;
+    savedRecord = record;
+  });
+
+  process.stdout.write(
+    `QUOTE_CODE_OK ref=${savedRecord.ref} path=${savedRecord.path} lines=${savedRecord.start_line}-${savedRecord.end_line} blob=${savedRecord.blob_oid.slice(0, 12)} sha256=${savedRecord.sha256.slice(0, 12)} count=${savedCount}\n`,
+  );
+}
+
+async function cmdRecordReview(argv) {
+  const { flags } = parseFlags(argv, "record-review");
+  const { repoRoot, gitDir, parentOid } = resolveRepoContext();
+  const { runDir, statePath } = loadRunState(gitDir, flags["run-id"]);
+  const liveTree = git(repoRoot, ["write-tree"]).stdout.trim();
+
+  if (flags.clear) {
+    if (
+      flags.by !== undefined ||
+      flags.tree !== undefined ||
+      flags.parent !== undefined ||
+      flags.context !== undefined
+    ) {
+      throw new Error("`record-review --clear` cannot be combined with --by, --tree, --parent, or --context.");
+    }
+    withRunLockSync(runDir, () => {
+      const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (freshState.parent_oid !== parentOid || freshState.tree_oid !== liveTree) {
+        throw new Error("Active run frozen parent/tree drifted since init; re-run init.");
+      }
+      freshState.recorded_reviews = [];
+      saveRunState(statePath, freshState);
+    });
+    process.stdout.write("RECORD_REVIEW_CLEARED count=0\n");
+    return;
+  }
+
+  if (!flags.by || !flags.tree || flags.parent === undefined) {
+    throw new Error(
+      '`record-review` requires `--by "<model> via <harness>" --tree <reviewed-tree-oid> --parent <reviewed-parent-oid|none>` (or `--clear`).',
+    );
+  }
+  const parsedSpec = parseReviewerSpec(flags.by, "--by");
+  const reviewedTree = assertGitOid(flags.tree, "tree");
+  const reviewedParent =
+    flags.parent === "none" ? null : assertGitOid(flags.parent, "parent", { allowNull: false });
+  if (flags.context !== undefined && !ALLOWED_REVIEW_CONTEXTS.has(flags.context)) {
+    throw new Error(
+      `Invalid --context "${flags.context}": allowed values are ${[...ALLOWED_REVIEW_CONTEXTS].join(", ")}.`,
+    );
+  }
+
+  let savedCount = 0;
+  withRunLockSync(runDir, () => {
+    const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (freshState.parent_oid !== parentOid) {
+      throw new Error(
+        `HEAD drifted since init (expected ${freshState.parent_oid}, got ${parentOid}). Re-run init.`,
+      );
+    }
+    if (freshState.tree_oid !== liveTree) {
+      throw new Error(
+        `Staged tree drifted since init (expected ${freshState.tree_oid.slice(0, 12)}, got ${liveTree.slice(0, 12)}). Re-run init.`,
+      );
+    }
+    if (reviewedTree !== liveTree || reviewedParent !== parentOid) {
+      throw new Error(
+        `STALE_REVIEW_TARGET: declared review target (parent=${reviewedParent ? reviewedParent.slice(0, 12) : "none"}, tree=${reviewedTree.slice(0, 12)}) does not match frozen active run (parent=${parentOid ? parentOid.slice(0, 12) : "none"}, tree=${liveTree.slice(0, 12)}).`,
+      );
+    }
+    const entry = {
+      harness: parsedSpec.harness,
+      model: parsedSpec.model,
+      ...(flags.context ? { review_context: flags.context } : {}),
+      reviewed_parent_oid: reviewedParent,
+      reviewed_tree_oid: reviewedTree,
+    };
+    const nextReviews = normalizeV3ContributorsRole(
+      [...(freshState.recorded_reviews || []), entry],
+      "review",
+      parseReviewerSpec,
+    );
+    freshState.recorded_reviews = nextReviews;
+    saveRunState(statePath, freshState);
+    savedCount = nextReviews.length;
+  });
+
+  process.stdout.write(
+    `RECORD_REVIEW_OK model=${parsedSpec.model} harness=${parsedSpec.harness} tree=${reviewedTree.slice(0, 12)} parent=${reviewedParent ? reviewedParent.slice(0, 12) : "none"} count=${savedCount}\n`,
+  );
+}
+
+function buildValidatedCommitPlan(repoCtx, runBundle, flags, multiContributors = {}) {
   const { repoRoot, parentOid } = repoCtx;
   const { runDir, state } = runBundle;
 
@@ -2998,52 +3821,190 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
       cleanUiNotes = assertSingleLineStructuralField(state.ui.notes, "ui.notes", 240);
     }
   }
-  const reviewers = normalizeReviewers(extraReviewers);
-  const schemaVersion =
-    reviewers.length > 0 || Boolean(noUiImpactReason) || Boolean(cleanUiNotes) ? 2 : 1;
+  const rawExtraReviewers = Array.isArray(multiContributors)
+    ? multiContributors
+    : multiContributors["reviewed-by"] || [];
+  const rawPlanned = Array.isArray(multiContributors) ? [] : multiContributors["planned-by"] || [];
+  const rawImplemented = Array.isArray(multiContributors)
+    ? []
+    : multiContributors["implemented-by"] || [];
 
-  const canonicalPayload = {
-    after: {
-      argv_display: state.after.argv_display,
-      exit_code: state.after.exit_code,
-      mode: state.after.mode,
-      quotes: afterSel.quotes,
-      stderr_sha256: state.after.stderr_sha256,
-      stdout_sha256: state.after.stdout_sha256,
-    },
-    before: state.before
+  const v3Planned = normalizeV3ContributorsRole(rawPlanned, "planning", parseReviewerSpec);
+  const v3Implemented = normalizeV3ContributorsRole(
+    rawImplemented,
+    "implementation",
+    parseReviewerSpec,
+  );
+  const recordedReviews = normalizeV3ContributorsRole(
+    Array.isArray(state.recorded_reviews) ? state.recorded_reviews : [],
+    "review",
+    parseReviewerSpec,
+  );
+  for (const r of recordedReviews) {
+    if (r.reviewed_tree_oid !== liveTree || r.reviewed_parent_oid !== parentOid) {
+      throw new Error(
+        `STALE_REVIEW_TARGET: recorded review by "${r.model} via ${r.harness}" targets (parent=${r.reviewed_parent_oid ? r.reviewed_parent_oid.slice(0, 12) : "none"}, tree=${r.reviewed_tree_oid?.slice(0, 12)}) instead of current (parent=${parentOid ? parentOid.slice(0, 12) : "none"}, tree=${liveTree.slice(0, 12)}). Re-review and re-run \`record-review\`.`,
+      );
+    }
+  }
+  assertSameModelReviewSeparation(recordedReviews, v3Implemented);
+
+  const sourceQuotes = Array.isArray(state.source_quotes) ? state.source_quotes : [];
+  if (sourceQuotes.length > 0) {
+    revalidateSourceQuotes({
+      parentOid,
+      quotes: sourceQuotes,
+      repoRoot,
+      scanPrivacyFn: scanPublicTextPrivacy,
+      treeOid: liveTree,
+    });
+  }
+
+  const resolveMediaSize = (slotName, slotMeta) => {
+    if (!slotMeta) return null;
+    if (Number.isSafeInteger(slotMeta.size_bytes) && slotMeta.size_bytes > 0) {
+      return slotMeta.size_bytes;
+    }
+    const p = path.join(runDir, "ui", `${slotName}.${slotMeta.ext}`);
+    return fs.statSync(p).size;
+  };
+
+  const hasV3Feature =
+    sourceQuotes.length > 0 ||
+    v3Planned.length > 0 ||
+    v3Implemented.length > 0 ||
+    recordedReviews.length > 0 ||
+    state.ui?.after?.kind === "video";
+
+  // Keep legacy v2 normalizeReviewers for pure v2 commits; in v3 enforce strict duplicate rejection
+  const legacyReviewers = hasV3Feature ? [] : normalizeReviewers(rawExtraReviewers);
+  const v3UnboundReviewers = hasV3Feature
+    ? normalizeV3ContributorsRole(rawExtraReviewers, "review", parseReviewerSpec)
+    : [];
+
+  const schemaVersion = hasV3Feature
+    ? 3
+    : legacyReviewers.length > 0 || Boolean(noUiImpactReason) || Boolean(cleanUiNotes)
+      ? 2
+      : 1;
+
+  let canonicalPayload;
+  let v3Contributors = null;
+  if (schemaVersion === 3) {
+    // Reject duplicate/conflicting identity supplied through both record-review and commit --reviewed-by (Decision C4)
+    const combinedReviews = normalizeV3ContributorsRole(
+      [...recordedReviews, ...v3UnboundReviewers],
+      "review",
+      parseReviewerSpec,
+    );
+    assertSameModelReviewSeparation(combinedReviews, v3Implemented);
+    const contribObj = {};
+    if (v3Planned.length > 0) contribObj.planning = v3Planned;
+    if (v3Implemented.length > 0) contribObj.implementation = v3Implemented;
+    if (combinedReviews.length > 0) contribObj.review = combinedReviews;
+    if (Object.keys(contribObj).length > 0) {
+      v3Contributors = contribObj;
+    }
+    const v3Ui = state.ui
       ? {
-          argv_display: state.before.argv_display,
-          exit_code: state.before.exit_code,
-          mode: state.before.mode,
-          quotes: beforeQuotes,
-          stderr_sha256: state.before.stderr_sha256,
-          stdout_sha256: state.before.stdout_sha256,
-        }
-      : null,
-    case_name: caseName,
-    ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
-    overlay: state.overlay || [],
-    parent_oid: parentOid,
-    ...(reviewers.length > 0 ? { reviewers } : {}),
-    schema_version: schemaVersion,
-    scope,
-    tree_oid: liveTree,
-    type,
-    ui: state.ui
-      ? {
-          after_sha256: state.ui.after.sha256,
-          before_sha256: state.ui.before ? state.ui.before.sha256 : null,
+          after: {
+            format: normalizeV3MediaFormat(state.ui.after.format),
+            kind: state.ui.after.kind || "image",
+            sha256: state.ui.after.sha256,
+            size_bytes: resolveMediaSize("after", state.ui.after),
+          },
+          before: state.ui.before
+            ? {
+                format: normalizeV3MediaFormat(state.ui.before.format),
+                kind: state.ui.before.kind || "image",
+                sha256: state.ui.before.sha256,
+                size_bytes: resolveMediaSize("before", state.ui.before),
+              }
+            : null,
           new_surface_reason: state.ui.new_surface_reason,
           ...(cleanUiNotes ? { notes: cleanUiNotes } : {}),
           route: state.ui.route,
           theme: state.ui.theme,
           viewport: state.ui.viewport,
         }
-      : null,
-    verification_mode: effectiveMode,
-  };
+      : null;
+    canonicalPayload = {
+      after: {
+        argv_display: state.after.argv_display,
+        exit_code: state.after.exit_code,
+        mode: state.after.mode,
+        quotes: afterSel.quotes,
+        stderr_sha256: state.after.stderr_sha256,
+        stdout_sha256: state.after.stdout_sha256,
+      },
+      before: state.before
+        ? {
+            argv_display: state.before.argv_display,
+            exit_code: state.before.exit_code,
+            mode: state.before.mode,
+            quotes: beforeQuotes,
+            stderr_sha256: state.before.stderr_sha256,
+            stdout_sha256: state.before.stdout_sha256,
+          }
+        : null,
+      case_name: caseName,
+      ...(v3Contributors ? { contributors: v3Contributors } : {}),
+      ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
+      overlay: state.overlay || [],
+      parent_oid: parentOid,
+      schema_version: 3,
+      scope,
+      ...(sourceQuotes.length > 0 ? { source_quotes: sourceQuotes } : {}),
+      tree_oid: liveTree,
+      type,
+      ui: v3Ui,
+      verification_mode: effectiveMode,
+    };
+  } else {
+    canonicalPayload = {
+      after: {
+        argv_display: state.after.argv_display,
+        exit_code: state.after.exit_code,
+        mode: state.after.mode,
+        quotes: afterSel.quotes,
+        stderr_sha256: state.after.stderr_sha256,
+        stdout_sha256: state.after.stdout_sha256,
+      },
+      before: state.before
+        ? {
+            argv_display: state.before.argv_display,
+            exit_code: state.before.exit_code,
+            mode: state.before.mode,
+            quotes: beforeQuotes,
+            stderr_sha256: state.before.stderr_sha256,
+            stdout_sha256: state.before.stdout_sha256,
+          }
+        : null,
+      case_name: caseName,
+      ...(noUiImpactReason ? { no_ui_impact_reason: noUiImpactReason } : {}),
+      overlay: state.overlay || [],
+      parent_oid: parentOid,
+      ...(legacyReviewers.length > 0 ? { reviewers: legacyReviewers } : {}),
+      schema_version: schemaVersion,
+      scope,
+      tree_oid: liveTree,
+      type,
+      ui: state.ui
+        ? {
+            after_sha256: state.ui.after.sha256,
+            before_sha256: state.ui.before ? state.ui.before.sha256 : null,
+            new_surface_reason: state.ui.new_surface_reason,
+            ...(cleanUiNotes ? { notes: cleanUiNotes } : {}),
+            route: state.ui.route,
+            theme: state.ui.theme,
+            viewport: state.ui.viewport,
+          }
+        : null,
+      verification_mode: effectiveMode,
+    };
+  }
 
+  const reviewers = legacyReviewers;
   const evidenceId = computeEvidenceId(canonicalPayload);
 
   const header = scope ? `${type}(${scope}): ${title}` : `${type}: ${title}`;
@@ -3088,20 +4049,42 @@ function buildValidatedCommitPlan(repoCtx, runBundle, flags, extraReviewers = []
   }
 
   msgLines.push("");
-  for (const r of reviewers) {
-    msgLines.push(formatReviewerTrailer(r));
+  if (schemaVersion === 3) {
+    for (const p of v3Contributors?.planning || []) {
+      msgLines.push(formatContributorTrailer("planning", p));
+    }
+    for (const impl of v3Contributors?.implementation || []) {
+      msgLines.push(formatContributorTrailer("implementation", impl));
+    }
+    for (const r of v3Contributors?.review || []) {
+      msgLines.push(formatContributorTrailer("review", r));
+    }
+    for (const q of sourceQuotes) {
+      msgLines.push(formatCodeQuoteTrailer(q));
+    }
+  } else {
+    for (const r of reviewers) {
+      msgLines.push(formatReviewerTrailer(r));
+    }
   }
   if (noUiImpactReason && !state.ui) {
     msgLines.push(`UI-Impact: none (${noUiImpactReason})`);
   }
   if (state.ui) {
-    const bRef = state.ui.before
-      ? `sha256:${state.ui.before.sha256.slice(0, 16)}`
-      : `none(${state.ui.new_surface_reason || "new"})`;
-    const aRef = `sha256:${state.ui.after.sha256.slice(0, 16)}`;
-    msgLines.push(
-      `UI-Evidence: route=${state.ui.route} viewport=${state.ui.viewport} before=${bRef} after=${aRef}`,
-    );
+    if (schemaVersion === 3) {
+      msgLines.push(formatV3UiEvidenceTrailer(canonicalPayload.ui));
+    } else {
+      const bRef = state.ui.before
+        ? `sha256:${state.ui.before.sha256.slice(0, 16)}`
+        : `none(${state.ui.new_surface_reason || "new"})`;
+      const aRef = `sha256:${state.ui.after.sha256.slice(0, 16)}`;
+      msgLines.push(
+        `UI-Evidence: route=${state.ui.route} viewport=${state.ui.viewport} before=${bRef} after=${aRef}`,
+      );
+    }
+  }
+  if (schemaVersion === 3) {
+    msgLines.push("Evidence-Schema: 3");
   }
   msgLines.push(`Evidence-ID: ${evidenceId}`);
 
@@ -3131,7 +4114,7 @@ async function cmdVerify(argv) {
   const { flags, multi } = parseFlags(argv, "verify");
   const repoCtx = resolveRepoContext();
   const runBundle = loadRunState(repoCtx.gitDir, flags["run-id"]);
-  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi["reviewed-by"]);
+  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi);
   process.stdout.write(
     `VERIFY_OK evidence_id=${plan.evidenceId} tree=${plan.liveTree}\n---\n${plan.commitMessage}`,
   );
@@ -3155,7 +4138,7 @@ async function cmdCommit(argv) {
   const { flags, multi } = parseFlags(argv, "commit");
   const repoCtx = resolveRepoContext();
   const runBundle = loadRunState(repoCtx.gitDir, flags["run-id"]);
-  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi["reviewed-by"]);
+  const plan = buildValidatedCommitPlan(repoCtx, runBundle, flags, multi);
 
   const msgFile = path.join(runBundle.runDir, "COMMIT_EDITMSG");
   writeFileAtomic(msgFile, Buffer.from(plan.commitMessage, "utf8"));
@@ -3205,7 +4188,9 @@ async function cmdCommit(argv) {
     committed_at: new Date().toISOString(),
     evidence_id: plan.evidenceId,
     granularity: plan.cleanGranularity,
-    ...(plan.reviewers.length > 0 ? { reviewers: plan.reviewers } : {}),
+    ...(plan.canonicalPayload.schema_version < 3 && plan.reviewers.length > 0
+      ? { reviewers: plan.reviewers }
+      : {}),
     staged_files: plan.liveStagedFiles,
     title: plan.title,
     ui_details: runBundle.state.ui
@@ -3251,17 +4236,52 @@ async function cmdInspect(argv) {
     printHelp();
     return;
   }
+  if (argv.includes("--run")) {
+    let runId = null;
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--run") continue;
+      if (a === "--run-id") {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+          throw new Error("Missing value for --run-id.");
+        }
+        runId = argv[++i];
+      } else if (a.startsWith("--run-id=")) {
+        runId = a.slice("--run-id=".length);
+      } else {
+        throw new Error(
+          `Unexpected argument "${a}" with \`inspect --run\`. Usage: node proof_commit.mjs inspect --run [--run-id <id>]`,
+        );
+      }
+    }
+    const { gitDir } = resolveRepoContext();
+    const { state } = loadRunState(gitDir, runId);
+    const out = {
+      case_name: state.case_name || "",
+      parent_oid: state.parent_oid ?? null,
+      recorded_reviews: state.recorded_reviews || [],
+      run_id: state.run_id,
+      source_quotes_count: (state.source_quotes || []).length,
+      staged_files: state.staged_files || [],
+      tree_oid: state.tree_oid,
+      verification_mode: state.verification_mode,
+    };
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    return;
+  }
   if (argv.length > 1 || (argv[0] && argv[0].startsWith("-"))) {
-    throw new Error("Usage: node proof_commit.mjs inspect [<commit-oid>]");
+    throw new Error("Usage: node proof_commit.mjs inspect [<commit-oid> | --run [--run-id <id>]]");
   }
   const targetRef = argv[0] || "HEAD";
   const { repoRoot, commonDir } = resolveRepoContext();
   const oid = git(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${targetRef}^{commit}`]).stdout.trim();
   const mapPath = path.join(commonDir, "proof-commit", "commits", `${oid}.json`);
   if (!fs.existsSync(mapPath)) {
-    throw new Error(`No local proof-commit record mapped for commit ${oid}.`);
+    throw new Error(
+      `INCOMPLETE_VERIFIABILITY: No local proof-commit bundle mapped for commit ${oid}; Git-native trailers and source blobs may still exist in Git history, but full bundle verifiability requires the original local manifest/logs.`,
+    );
   }
-  const mapping = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+  const mapping = parseJsonRejectDuplicateKeys(fs.readFileSync(mapPath, "utf8"), "commit_mapping");
   assertValidEvidenceIdFormat(mapping.evidence_id, "mapping.evidence_id");
   const digestHex = mapping.evidence_id.replace(/^sha256:/, "");
   const bundlesRoot = path.resolve(commonDir, "proof-commit", "bundles");
@@ -3270,6 +4290,11 @@ async function cmdInspect(argv) {
     throw new Error("Bundle directory containment check failed.");
   }
   const manifestPath = path.join(bundleDir, "manifest.json");
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(
+      `INCOMPLETE_VERIFIABILITY: Bundle manifest missing for commit ${oid} (${mapping.evidence_id}).`,
+    );
+  }
   process.stdout.write(fs.readFileSync(manifestPath, "utf8"));
 }
 
@@ -3282,6 +4307,8 @@ async function main() {
   if (sub === "stage") await cmdStage(rest);
   else if (sub === "init") await cmdInit(rest);
   else if (sub === "record") await cmdRecord(rest);
+  else if (sub === "quote-code") await cmdQuoteCode(rest);
+  else if (sub === "record-review") await cmdRecordReview(rest);
   else if (sub === "attach-ui") await cmdAttachUi(rest);
   else if (sub === "verify") await cmdVerify(rest);
   else if (sub === "commit") await cmdCommit(rest);

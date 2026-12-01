@@ -74,7 +74,7 @@ node <skill-dir>/scripts/proof_commit.mjs record \
 ```
 *(Default `--mode snapshot` materializes `T` into an isolated temp directory outside the repo. Use `--mode workspace` only when local `.venv`/`node_modules` cannot resolve outside the workspace; the commit will truthfully record `Verification: workspace`.)*
 
-### Step 4 — Attach UI Screenshots (Whenever Visual Output Changes)
+### Step 4 — Attach UI Screenshots or H.264 MP4 Video (Whenever Visual Output Changes)
 ```bash
 node <skill-dir>/scripts/proof_commit.mjs attach-ui \
   --before ./artifacts/before-mobile.png \
@@ -83,6 +83,7 @@ node <skill-dir>/scripts/proof_commit.mjs attach-ui \
   --viewport "390x844" \
   --notes "Filter bar wraps cleanly at 390px with zero horizontal overflow"
 ```
+*(For tree-bound source quotations via `quote-code` or Before/After MP4 recordings `<= 10,000,000` bytes with H.264 `avc1`, read [code-quotes-and-media.md](./references/code-quotes-and-media.md).)*
 
 ### Step 5 — Verify & Create the Commit
 ```bash
@@ -94,21 +95,23 @@ node <skill-dir>/scripts/proof_commit.mjs commit \
   --pick-before "accepts zero quantity" \
   --pick-after "accepts zero quantity"
 ```
-Confirm `proof_commit.mjs` reports `COMMIT_VERIFIED` (`tree`, `parent`, and `Evidence-ID` verified via `git cat-file commit`).
+Confirm `proof_commit.mjs` reports `COMMIT_VERIFIED` (`tree`, `parent`, and `Evidence-ID` verified via `git cat-file commit`). Never invent evidence, always verify the frozen staged state, and distinguish verified bytes from self-attested attribution.
 
-### Step 6 — Publish Per-Commit Verbatim & Visual Proof to GitHub PR (`gh >= 2.103.0`)
-After pushing your feature/fix branch (`git push -u origin <branch>`), publish or update the Pull Request with native `--attach` screenshot uploads and cryptographic/remote read-back verification:
+### Step 6 — Publish Per-Commit Verbatim & Visual Proof to GitHub PR (`gh >= 2.106.0` for video; `>= 2.103.0` for images)
+After pushing your feature/fix branch (`git push -u origin <branch>`), publish or update the Pull Request with native `--attach` media uploads and cryptographic/remote read-back verification:
 ```bash
 node <skill-dir>/scripts/proof_commit.mjs publish-pr \
   --base main \
   --title "fix(parser): allow zero quantity in boundary validation" \
   --closes 42
 ```
-`publish-pr` re-verifies every commit's Git object, `Evidence-ID`, raw log hashes, and PNG integrity across `base..HEAD`, verifies `origin` matches `--repo` on `github.com` (pass `--allow-custom-origin --repo host/owner/repo` for enterprise Git remotes while keeping `ls-remote` OID checks, or `--skip-push-check` for offline mock tests), uploads digest-bound `evc-<shortSha>-<before|after>-<sha256>` images from a clean staging working directory, verifies hosted screenshot bytes match each manifest's SHA-256 digest (pass `--allow-private-unverified-assets` on private repositories with cookie-gated attachments), preserves human PR notes outside its bounded report markers, recovers cleanly if a prior `--attach` upload partially succeeded, and verifies same-repo `OPEN` state, `headRefOid`, `baseRefName`, `baseRefOid` range consistency, and exact report read-back on GitHub.
+`publish-pr` re-verifies every commit's Git object, `Evidence-ID`, raw log hashes, source quotes, and image/MP4 integrity across `base..HEAD`, verifies `origin` matches `--repo` on `github.com` (pass `--allow-custom-origin --repo host/owner/repo` for enterprise Git remotes, or `--skip-push-check` for offline mock tests), uploads digest-bound media from a clean staging working directory, verifies hosted bytes match each manifest's SHA-256 digest (pass `--allow-private-unverified-assets` on private repositories with cookie-gated attachments), preserves human PR notes (including optional illustrative-only Mermaid diagrams) outside its bounded report markers, recovers cleanly if a prior `--attach` upload partially succeeded, and verifies same-repo `OPEN` state, `headRefOid`, `baseRefName`, `baseRefOid` range consistency, and exact report read-back on GitHub.
 
-### Optional — Record Independent Reviewer Model + Harness Provenance
-When (and **only** when) a separate, independent model/agent review actually inspected the staged diff or branch—never record unexecuted reviews or the authoring session itself—append `--reviewed-by "<model> via <harness>"` (self-attested provenance; repeatable; also accepts `<model> @ <harness>` or `<model> [<harness>]`) to `commit` (emits `AI-Reviewed-By:` trailer bound into `Evidence-ID`) or `publish-pr` (records `Branch AI-Reviewed-By:` locally per HEAD OID; clear via `--clear-reviewers`):
+### Optional — Multi-Role AI Provenance & Target-Bound Independent Review
+Never record unexecuted reviews or the authoring session itself as an independent reviewer; bind commit-level independent reviews to the exact frozen `(parent, tree)` pair via `inspect --run` + `record-review --by "<m> via <h>" --tree <oid> --parent <oid|none>` (or pass `--planned-by`, `--implemented-by`, and `--reviewed-by` on `commit` / `publish-pr`). For full rules (`AI-Planned-By`, `AI-Implemented-By`, `AI-Reviewed-By`, `separate_session`, and base/head PR binding), read [ai-provenance.md](./references/ai-provenance.md).
 ```bash
---reviewed-by "claude-opus-5-5-high via Antigravity CLI" \
---reviewed-by "gpt-6.2-astra (xhigh) via Codex CLI"
+--planned-by "gpt-6-pro via ChatGPT Web" \
+--implemented-by "gemini-4-neon-xhigh via Antigravity" \
+--reviewed-by "claude-opus-5-5-high via Antigravity CLI"
 ```
+*(For Lean 4 formal mathematical/algorithmic proof verification via `lake comparator`, install the separate companion skill `skills/evidence-commit-lean`.)*
