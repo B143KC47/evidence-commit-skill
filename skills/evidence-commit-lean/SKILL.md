@@ -25,6 +25,9 @@ node <core-skill-dir>/scripts/proof_commit.mjs record --phase after -- \
   node <lean-skill-dir>/scripts/verify_lean.mjs check \
     --config /trusted/comparator.json \
     --challenge-export /trusted/challenge.ndjson \
+    --challenge-commit <approved-base-commit-oid> \
+    --trusted-toolchain /trusted/lean-toolchain \
+    --trusted-manifest /trusted/lake-manifest.json \
     --proof-scope mathematical_model \
     --paranoid \
     --mode authoritative

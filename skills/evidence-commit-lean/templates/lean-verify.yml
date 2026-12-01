@@ -1,6 +1,7 @@
 # Ready-to-adopt Protected Linux CI Template for Lean 4 Formal Verification
 # Copy into .github/workflows/lean-verify.yml and protect this workflow on your default branch.
 # Never run untrusted PR candidate code inside `pull_request_target`.
+# Adjust VERIFY_LEAN_SCRIPT to match where `evidence-commit-lean` is installed in your repo.
 
 name: Lean 4 Authoritative Comparator
 
@@ -11,28 +12,34 @@ on:
 permissions:
   contents: read
 
+env:
+  VERIFY_LEAN_SCRIPT: .agents/skills/evidence-commit-lean/scripts/verify_lean.mjs
+
 jobs:
   lean-comparator:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Preflight Bubblewrap sandbox (fail closed)
+      - name: Preflight Bubblewrap read-only sandbox (fail closed)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap
-          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net true
+          OUT="$(bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net sh -c 'test ! -w / && printf BWRAP_SANDBOX_OK')"
+          test "$OUT" = "BWRAP_SANDBOX_OK"
 
-      - name: Checkout trusted base specification closure
+      - name: Checkout exact trusted base commit closure
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.base_ref }}
+          ref: ${{ github.event.pull_request.base.sha }}
           path: trusted-challenge
+          persist-credentials: false
 
-      - name: Checkout candidate PR revision
+      - name: Checkout candidate PR revision (no credentials persisted)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: candidate-solution
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -41,7 +48,7 @@ jobs:
 
       - name: Install pinned Lean toolchain from trusted challenge
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/v4.0.0/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           TOOLCHAIN="$(tr -d '\r\n' < trusted-challenge/lean-toolchain)"
           "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
@@ -50,16 +57,35 @@ jobs:
       - name: Export trusted challenge closure outside candidate control
         working-directory: trusted-challenge
         run: |
-          lake build
-          lake env leanexport Challenge > ../trusted-challenge.ndjson
+          CHALLENGE_MOD="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("comparator.json","utf8")).challenge_module)')"
+          lake build "$CHALLENGE_MOD"
+          SYSROOT="$(lean --print-prefix)"
+          LEANEXPORT="$SYSROOT/bin/leanexport"
+          test -x "$LEANEXPORT"
+          lake env "$LEANEXPORT" "$CHALLENGE_MOD" > ../trusted-challenge.ndjson
 
-      - name: Judge candidate proof with sandboxed lake comparator (--paranoid)
+      - name: Enforce trusted build closure and run sandboxed lake comparator (--paranoid)
         run: |
           rm -rf candidate-solution/.lake
-          node trusted-challenge/skills/evidence-commit-lean/scripts/verify_lean.mjs check \
+          cp trusted-challenge/lean-toolchain candidate-solution/lean-toolchain
+          cp trusted-challenge/lake-manifest.json candidate-solution/lake-manifest.json
+          if [ -f trusted-challenge/lakefile.toml ]; then
+            cp trusted-challenge/lakefile.toml candidate-solution/lakefile.toml
+            rm -f candidate-solution/lakefile.lean
+          elif [ -f trusted-challenge/lakefile.lean ]; then
+            cp trusted-challenge/lakefile.lean candidate-solution/lakefile.lean
+            rm -f candidate-solution/lakefile.toml
+          fi
+          SCRIPT_PATH="trusted-challenge/${VERIFY_LEAN_SCRIPT}"
+          if [ ! -f "$SCRIPT_PATH" ]; then
+            SCRIPT_PATH="trusted-challenge/skills/evidence-commit-lean/scripts/verify_lean.mjs"
+          fi
+          node "$SCRIPT_PATH" check \
             --config trusted-challenge/comparator.json \
             --challenge-export trusted-challenge.ndjson \
             --challenge-commit "${{ github.event.pull_request.base.sha }}" \
+            --trusted-toolchain trusted-challenge/lean-toolchain \
+            --trusted-manifest trusted-challenge/lake-manifest.json \
             --project-dir candidate-solution \
             --proof-scope mathematical_model \
             --paranoid \

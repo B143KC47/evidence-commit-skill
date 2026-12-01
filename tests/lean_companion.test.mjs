@@ -118,10 +118,18 @@ test("L03, L04, L06, L07: strict comparator config, axiom allowlist, proof_scope
   }
 });
 
-test("L05: unavailable Bubblewrap fails closed in authoritative mode and never silently drops sandbox", () => {
+test("L05, H1, H2, M5: authoritative trust closure, binary-override bans, and Bubblewrap fail-closed behavior hold", () => {
   const { configPath, dir } = makeMinimalLeanDir();
   const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), "evc-lean-mock-"));
   try {
+    const trustedExport = path.join(mockDir, "challenge.ndjson");
+    const trustedToolchain = path.join(mockDir, "trusted-toolchain");
+    const trustedManifest = path.join(mockDir, "trusted-manifest.json");
+    const challengeCommit = "a".repeat(40);
+    fs.writeFileSync(trustedExport, '{"meta":"challenge"}\n', "utf8");
+    fs.copyFileSync(path.join(dir, "lean-toolchain"), trustedToolchain);
+    fs.copyFileSync(path.join(dir, "lake-manifest.json"), trustedManifest);
+
     const mockLake = path.join(mockDir, "mock_lake.mjs");
     fs.writeFileSync(
       mockLake,
@@ -139,16 +147,104 @@ test("L05: unavailable Bubblewrap fails closed in authoritative mode and never s
     const noBwrap = () => ({ available: false, reason: "bwrap missing in test" });
     const okBwrap = () => ({ available: true, reason: null });
 
+    const authBaseFlags = {
+      "challenge-commit": challengeCommit,
+      "challenge-export": trustedExport,
+      config: configPath,
+      mode: "authoritative",
+      "project-dir": dir,
+      "proof-scope": "mathematical_model",
+      "trusted-manifest": trustedManifest,
+      "trusted-toolchain": trustedToolchain,
+    };
+
+    // H1: Authoritative mode REQUIRES --challenge-export and --challenge-commit
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "challenge-export": undefined }, { preflightFn: okBwrap }),
+      /requires `--challenge-export/,
+    );
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "challenge-commit": undefined }, { preflightFn: okBwrap }),
+      /requires `--challenge-commit/,
+    );
+
+    // H2: Authoritative mode REQUIRES --trusted-toolchain and --trusted-manifest and enforces byte equality + >= v4.35.0
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "trusted-toolchain": undefined }, { preflightFn: okBwrap }),
+      /requires `--trusted-toolchain/,
+    );
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "trusted-manifest": undefined }, { preflightFn: okBwrap }),
+      /requires `--trusted-manifest/,
+    );
+
+    const badTcFile = path.join(mockDir, "other-toolchain");
+    fs.writeFileSync(badTcFile, "leanprover/lean4:v4.35.0\n", "utf8");
+    assert.throws(
+      () =>
+        runLeanCheck(
+          { ...authBaseFlags, "lake-bin": mockLake, "trusted-toolchain": badTcFile },
+          { _allowTestOverrides: true, preflightFn: okBwrap },
+        ),
+      /TRUST_CLOSURE_MISMATCH.*lean-toolchain/,
+    );
+
+    const badManFile = path.join(mockDir, "other-manifest.json");
+    fs.writeFileSync(badManFile, '{"version":"1.1.0","packages":[{"name":"evil"}]}\n', "utf8");
+    assert.throws(
+      () =>
+        runLeanCheck(
+          { ...authBaseFlags, "lake-bin": mockLake, "trusted-manifest": badManFile },
+          { _allowTestOverrides: true, preflightFn: okBwrap },
+        ),
+      /TRUST_CLOSURE_MISMATCH.*lake-manifest\.json/,
+    );
+
+    // Old Lean (< v4.35.0) is rejected
+    const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), "evc-lean-old-"));
+    try {
+      fs.writeFileSync(path.join(oldDir, "lean-toolchain"), "leanprover/lean4:v4.34.0\n", "utf8");
+      fs.copyFileSync(path.join(dir, "lake-manifest.json"), path.join(oldDir, "lake-manifest.json"));
+      assert.throws(
+        () =>
+          runLeanCheck(
+            {
+              config: configPath,
+              mode: "diagnostic",
+              "project-dir": oldDir,
+              "proof-scope": "mathematical_model",
+            },
+            { preflightFn: noBwrap },
+          ),
+        /requires Lean >= v4\.35\.0/,
+      );
+    } finally {
+      fs.rmSync(oldDir, { recursive: true, force: true });
+    }
+
+    // M5: Binary overrides (--lake-bin, --bwrap-bin, COMPARATOR_BWRAP) forbidden in authoritative mode
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "lake-bin": mockLake }, { preflightFn: okBwrap }),
+      /Binary overrides .* forbidden in `--mode authoritative`/,
+    );
+    assert.throws(
+      () => runLeanCheck({ ...authBaseFlags, "bwrap-bin": "/bin/true" }, { preflightFn: okBwrap }),
+      /Binary overrides .* forbidden in `--mode authoritative`/,
+    );
+    process.env.COMPARATOR_BWRAP = "/bin/true";
+    try {
+      assert.throws(
+        () => runLeanCheck(authBaseFlags, { preflightFn: okBwrap }),
+        /Binary overrides .* forbidden in `--mode authoritative`/,
+      );
+    } finally {
+      delete process.env.COMPARATOR_BWRAP;
+    }
+
     // Authoritative + no bwrap -> exit 2, result=unavailable (never falls back!)
     const authUnavailable = runLeanCheck(
-      {
-        config: configPath,
-        "lake-bin": mockLake,
-        mode: "authoritative",
-        "project-dir": dir,
-        "proof-scope": "mathematical_model",
-      },
-      { preflightFn: noBwrap },
+      { ...authBaseFlags, "lake-bin": mockLake },
+      { _allowTestOverrides: true, preflightFn: noBwrap },
     );
     assert.equal(authUnavailable.exitCode, 2);
     assert.equal(authUnavailable.receipt.result, "unavailable");
@@ -159,14 +255,11 @@ test("L05: unavailable Bubblewrap fails closed in authoritative mode and never s
       () =>
         runLeanCheck(
           {
+            ...authBaseFlags,
             "allow-inadvisable-no-sandbox": true,
-            config: configPath,
             "lake-bin": mockLake,
-            mode: "authoritative",
-            "project-dir": dir,
-            "proof-scope": "mathematical_model",
           },
-          { preflightFn: noBwrap },
+          { _allowTestOverrides: true, preflightFn: noBwrap },
         ),
       /forbidden in `--mode authoritative`/,
     );
@@ -205,34 +298,29 @@ test("L05: unavailable Bubblewrap fails closed in authoritative mode and never s
     // Authoritative + working bwrap + --paranoid -> accepted (exit 0), NEVER passes --inadvisably-no-sandbox
     const authAccept = runLeanCheck(
       {
-        config: configPath,
+        ...authBaseFlags,
         "lake-bin": mockLake,
-        mode: "authoritative",
         paranoid: true,
-        "project-dir": dir,
         "proof-scope": "implementation_refinement",
       },
-      { preflightFn: okBwrap },
+      { _allowTestOverrides: true, preflightFn: okBwrap },
     );
     assert.equal(authAccept.exitCode, 0);
     assert.equal(authAccept.receipt.result, "accepted");
     assert.equal(authAccept.receipt.sandbox, "bubblewrap");
     assert.equal(authAccept.receipt.checker_policy, "comparator-paranoid");
+    assert.equal(authAccept.receipt.challenge_commit_oid, challengeCommit);
+    assert.match(authAccept.receipt.challenge_export_sha256, /^[0-9a-f]{64}$/);
     assert.match(authAccept.stdout, /--paranoid/);
+    assert.match(authAccept.stdout, /--challenge-from-export=/);
     assert.doesNotMatch(authAccept.stdout, /--inadvisably-no-sandbox/);
 
     // Authoritative rejection -> exit 1, result=rejected
     process.env.MOCK_LAKE_MODE = "reject";
     try {
       const authReject = runLeanCheck(
-        {
-          config: configPath,
-          "lake-bin": mockLake,
-          mode: "authoritative",
-          "project-dir": dir,
-          "proof-scope": "mathematical_model",
-        },
-        { preflightFn: okBwrap },
+        { ...authBaseFlags, "lake-bin": mockLake },
+        { _allowTestOverrides: true, preflightFn: okBwrap },
       );
       assert.equal(authReject.exitCode, 1);
       assert.equal(authReject.receipt.result, "rejected");
@@ -392,6 +480,73 @@ test(
       );
       assert.equal(sorryCheatRes.status, 1, `sorry cheat must fail:\n${sorryCheatRes.stdout}\n${sorryCheatRes.stderr}`);
       assert.match(sorryCheatRes.stdout, /LEAN_VERIFY_RESULT result=diagnostic_fail/);
+
+      // 4. M6: Transitive helper-definition tampering (redefining `def Correct := True` while keeping identical theorem signature)
+      fs.writeFileSync(
+        path.join(dir, "Challenge.lean"),
+        "def Correct (n : Nat) : Prop := n + 0 = n\ntheorem add_zero_demo (n : Nat) : Correct n := by sorry\n",
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(dir, "Solution.lean"),
+        "def Correct (n : Nat) : Prop := n + 0 = n\ntheorem add_zero_demo (n : Nat) : Correct n := by simp [Correct]\n",
+        "utf8",
+      );
+      const validHelperRes = spawnSync(
+        process.execPath,
+        [
+          VERIFY_LEAN_PATH,
+          "check",
+          "--config",
+          configPath,
+          "--project-dir",
+          dir,
+          "--proof-scope",
+          "mathematical_model",
+          "--mode",
+          "diagnostic",
+          "--allow-inadvisable-no-sandbox",
+        ],
+        { encoding: "utf8", timeout: 120000, windowsHide: true },
+      );
+      assert.equal(
+        validHelperRes.status,
+        0,
+        `Matching helper definition must pass:\n${validHelperRes.stdout}\n${validHelperRes.stderr}`,
+      );
+
+      fs.writeFileSync(
+        path.join(dir, "Solution.lean"),
+        "def Correct (n : Nat) : Prop := True\ntheorem add_zero_demo (n : Nat) : Correct n := by trivial\n",
+        "utf8",
+      );
+      const tamperedHelperRes = spawnSync(
+        process.execPath,
+        [
+          VERIFY_LEAN_PATH,
+          "check",
+          "--config",
+          configPath,
+          "--project-dir",
+          dir,
+          "--proof-scope",
+          "mathematical_model",
+          "--mode",
+          "diagnostic",
+          "--allow-inadvisable-no-sandbox",
+        ],
+        { encoding: "utf8", timeout: 120000, windowsHide: true },
+      );
+      assert.equal(
+        tamperedHelperRes.status,
+        1,
+        `Tampered helper definition must fail:\n${tamperedHelperRes.stdout}\n${tamperedHelperRes.stderr}`,
+      );
+      assert.match(tamperedHelperRes.stdout, /LEAN_VERIFY_RESULT result=diagnostic_fail/);
+      assert.match(
+        `${tamperedHelperRes.stdout}\n${tamperedHelperRes.stderr}`,
+        /SPEC_CLOSURE_DEFN_MISMATCH/,
+      );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

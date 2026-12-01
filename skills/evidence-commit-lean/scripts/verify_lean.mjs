@@ -3,10 +3,13 @@
  * verify_lean.mjs — Zero-dependency standalone companion adapter for Lean 4 (>= v4.35.0)
  * `lake comparator` verification (Decision E, L01–L07).
  *
- * Guarantees:
+ * Hardened trust boundaries:
  * - Enforces 3-state proof_scope (mathematical_model | lean_definition | implementation_refinement)
- * - Validates comparator.json strictly (rejects duplicate keys, empty theorems, non-standard axioms)
- * - Preflights real Bubblewrap (`bwrap`) execution; NEVER silently falls back to --inadvisably-no-sandbox
+ * - Validates comparator.json strictly (duplicate keys, non-empty theorems, default-deny axiom allowlist)
+ * - Authoritative mode REQUIRES --challenge-export, --challenge-commit, --trusted-toolchain, --trusted-manifest
+ *   and enforces byte equality with candidate lean-toolchain / lake-manifest.json + ELAN_TOOLCHAIN pinning
+ * - Authoritative mode REJECTS --lake-bin, --bwrap-bin, COMPARATOR_BWRAP, and --allow-inadvisable-no-sandbox
+ * - Preflights real Bubblewrap (`bwrap`) read-only root isolation (rejects /bin/true spoof)
  * - Never accepts candidate-supplied --solution-from-export
  * - Preserves upstream Comparator exit codes: 0 (accepted/diagnostic_pass), 1 (rejected/diagnostic_fail), 2 (unavailable)
  */
@@ -29,9 +32,29 @@ export const STANDARD_PERMITTED_AXIOMS = new Set([
   "Classical.choice",
 ]);
 const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const MIN_LEAN_MAJOR = 4;
+const MIN_LEAN_MINOR = 35;
 
 function sha256Hex(bufOrStr) {
   return crypto.createHash("sha256").update(bufOrStr).digest("hex");
+}
+
+export function assertSupportedLeanToolchain(toolchainStr) {
+  const trimmed = String(toolchainStr || "").trim();
+  const m = /^leanprover\/lean4:v(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9._-]+)?$/.exec(trimmed);
+  if (!m) {
+    throw new Error(
+      `Unsupported or non-official lean-toolchain "${trimmed}": expected pinned "leanprover/lean4:v<major>.<minor>.<patch>" (>= v4.35.0).`,
+    );
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  if (major < MIN_LEAN_MAJOR || (major === MIN_LEAN_MAJOR && minor < MIN_LEAN_MINOR)) {
+    throw new Error(
+      `Unsupported Lean toolchain "${trimmed}": lake comparator requires Lean >= v${MIN_LEAN_MAJOR}.${MIN_LEAN_MINOR}.0.`,
+    );
+  }
+  return trimmed;
 }
 
 export function parseStrictJson(rawText, label = "JSON") {
@@ -213,20 +236,35 @@ export function validateComparatorConfig(config) {
   };
 }
 
-export function preflightBubblewrap(bwrapBin = process.env.COMPARATOR_BWRAP || "bwrap") {
+export function preflightBubblewrap(bwrapBin = "bwrap") {
   if (process.platform !== "linux") {
     return {
       available: false,
       reason: `Bubblewrap sandboxing requires Linux namespaces (current platform: ${process.platform}).`,
     };
   }
+  // Verify real read-only root mount + expected stdout token (blocks /bin/true spoofing, M5)
   const res = spawnSync(
     bwrapBin,
-    ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "true"],
+    [
+      "--ro-bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "--unshare-net",
+      "sh",
+      "-c",
+      "test ! -w / && printf BWRAP_SANDBOX_OK",
+    ],
     { encoding: "utf8", timeout: 10000, windowsHide: true },
   );
-  if (res.error || res.status !== 0) {
-    const detail = res.error ? res.error.message : (res.stderr || `exit ${res.status}`).trim();
+  if (res.error || res.status !== 0 || (res.stdout || "").trim() !== "BWRAP_SANDBOX_OK") {
+    const detail = res.error
+      ? res.error.message
+      : (res.stderr || res.stdout || `exit ${res.status}`).trim();
     return { available: false, reason: `Bubblewrap preflight failed: ${detail}` };
   }
   return { available: true, reason: null };
@@ -255,6 +293,8 @@ function parseCliArgs(argv) {
     "project-dir",
     "proof-scope",
     "timeout-ms",
+    "trusted-manifest",
+    "trusted-toolchain",
   ]);
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -300,23 +340,25 @@ function printHelp() {
   process.stdout.write(`Usage: node verify_lean.mjs check [options]
 
 Options:
-  --config <path>                  Trusted comparator.json path (required)
-  --proof-scope <scope>            mathematical_model | lean_definition | implementation_refinement (required)
-  --project-dir <dir>              Candidate Lean project directory (default: cwd)
-  --challenge-export <path>        Trusted challenge NDJSON export (--challenge-from-export)
-  --challenge-commit <oid>         Approved challenge Git commit OID for receipt metadata
+  --config <path>                   Trusted comparator.json path (required)
+  --proof-scope <scope>             mathematical_model | lean_definition | implementation_refinement (required)
+  --project-dir <dir>               Candidate Lean project directory (default: cwd)
+  --challenge-export <path>         Trusted challenge NDJSON export (REQUIRED in authoritative mode)
+  --challenge-commit <oid>          Approved challenge Git commit OID (REQUIRED in authoritative mode)
+  --trusted-toolchain <path>        Trusted lean-toolchain file for byte-equality check (REQUIRED in authoritative mode)
+  --trusted-manifest <path>         Trusted lake-manifest.json file for byte-equality check (REQUIRED in authoritative mode)
   --mode <authoritative|diagnostic> Verification tier (default: authoritative)
-  --paranoid                       Enable bundled multi-kernel checkers (--paranoid)
-  --allow-inadvisable-no-sandbox   Diagnostic-only explicit opt-in when Bubblewrap is unavailable
-  --output-receipt <path>          Optional path to write JSON verification receipt
-  --lake-bin <path>                Override lake executable (testing)
-  --bwrap-bin <path>               Override bwrap executable (testing)
-  --timeout-ms <n>                 Subprocess timeout in ms (default: 600000)
+  --paranoid                        Enable bundled multi-kernel checkers (--paranoid)
+  --allow-inadvisable-no-sandbox    Diagnostic-only explicit opt-in when Bubblewrap is unavailable
+  --output-receipt <path>           Optional path to write JSON verification receipt
+  --lake-bin <path>                 Diagnostic-only lake executable override
+  --bwrap-bin <path>                Diagnostic-only bwrap executable override
+  --timeout-ms <n>                  Subprocess timeout in ms (default: 600000)
 `);
 }
 
-function tryReadGitTreeOid(projectDir) {
-  const res = spawnSync("git", ["write-tree"], {
+function tryReadGitHeadOid(projectDir) {
+  const res = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
     cwd: projectDir,
     encoding: "utf8",
     windowsHide: true,
@@ -327,158 +369,27 @@ function tryReadGitTreeOid(projectDir) {
   return null;
 }
 
-export function runLeanCheck(flags, { preflightFn = preflightBubblewrap } = {}) {
-  const mode = flags.mode || "authoritative";
-  if (mode !== "authoritative" && mode !== "diagnostic") {
-    throw new Error(`Invalid --mode "${mode}": expected "authoritative" or "diagnostic".`);
-  }
-  const proofScope = flags["proof-scope"];
-  if (!ALLOWED_PROOF_SCOPES.has(proofScope)) {
-    throw new Error(
-      `Invalid --proof-scope "${proofScope}": must be one of [${[...ALLOWED_PROOF_SCOPES].join(", ")}] (unrestricted "implementation" is disallowed).`,
-    );
-  }
-  if (mode === "authoritative" && flags["allow-inadvisable-no-sandbox"]) {
-    throw new Error(
-      "`--allow-inadvisable-no-sandbox` is forbidden in `--mode authoritative`; use `--mode diagnostic` for local non-authoritative feedback.",
-    );
-  }
-  if (!flags.config) {
-    throw new Error("`--config <trusted-comparator.json>` is required.");
-  }
-
-  const projectDir = path.resolve(flags["project-dir"] || process.cwd());
-  const configPath = path.resolve(flags.config);
-  if (!fs.existsSync(configPath)) {
-    throw new Error(`Trusted comparator config not found: ${configPath}`);
-  }
-  const configBytes = fs.readFileSync(configPath);
-  const parsedConfig = validateComparatorConfig(
-    parseStrictJson(configBytes.toString("utf8"), "comparator.json"),
-  );
-
-  const toolchainPath = path.join(projectDir, "lean-toolchain");
-  const manifestPath = path.join(projectDir, "lake-manifest.json");
-  if (!fs.existsSync(toolchainPath)) {
-    throw new Error(`Pinned lean-toolchain file missing in ${projectDir}.`);
-  }
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(
-      `Pinned lake-manifest.json missing in ${projectDir}; lake comparator requires an existing manifest.`,
-    );
-  }
-  const toolchain = fs.readFileSync(toolchainPath, "utf8").trim();
-  if (!toolchain) {
-    throw new Error("lean-toolchain file is empty.");
-  }
-  const manifestBytes = fs.readFileSync(manifestPath);
-
-  let challengeExportPath = null;
-  let challengeExportSha = null;
-  if (flags["challenge-export"]) {
-    challengeExportPath = path.resolve(flags["challenge-export"]);
-    if (!fs.existsSync(challengeExportPath)) {
-      throw new Error(`Trusted challenge export not found: ${challengeExportPath}`);
-    }
-    challengeExportSha = sha256Hex(fs.readFileSync(challengeExportPath));
-  }
-
-  let challengeCommitOid = null;
-  if (flags["challenge-commit"]) {
-    if (!GIT_OID_RE.test(flags["challenge-commit"])) {
-      throw new Error(`Invalid --challenge-commit "${flags["challenge-commit"]}": expected full lowercase Git OID.`);
-    }
-    challengeCommitOid = flags["challenge-commit"];
-  }
-
-  const bwrapCheck = preflightFn(flags["bwrap-bin"] || process.env.COMPARATOR_BWRAP || "bwrap");
-  const checkerPolicy = flags.paranoid ? "comparator-paranoid" : "comparator-kernel";
-
-  const baseReceipt = {
-    candidate_tree_oid: tryReadGitTreeOid(projectDir),
-    challenge_commit_oid: challengeCommitOid,
-    challenge_config_sha256: sha256Hex(configBytes),
-    challenge_export_sha256: challengeExportSha,
-    checker_policy: checkerPolicy,
-    dependency_manifest_sha256: sha256Hex(manifestBytes),
-    mode,
-    permitted_axioms: parsedConfig.permitted_axioms,
-    proof_scope: proofScope,
-    receipt_version: 1,
-    theorem_names: parsedConfig.theorem_names,
-    toolchain,
-  };
-
-  if (!bwrapCheck.available) {
-    if (mode === "authoritative" || !flags["allow-inadvisable-no-sandbox"]) {
-      const receipt = {
-        ...baseReceipt,
-        diagnostic_note: bwrapCheck.reason,
-        result: "unavailable",
-        sandbox: "none",
-      };
-      return { exitCode: 2, receipt, stderr: bwrapCheck.reason, stdout: "" };
-    }
-  }
-
-  const useSandbox = bwrapCheck.available;
-  const lakeBin = flags["lake-bin"] || "lake";
-  const lakeArgs = ["comparator", `--config=${configPath}`];
-  if (challengeExportPath) {
-    lakeArgs.push(`--challenge-from-export=${challengeExportPath}`);
-  }
-  if (flags.paranoid) {
-    lakeArgs.push("--paranoid");
-  }
-  if (!useSandbox) {
-    lakeArgs.push("--inadvisably-no-sandbox");
-  }
-
-  const timeoutMs = flags["timeout-ms"] ? Number(flags["timeout-ms"]) : 600_000;
-  let exe = lakeBin;
-  let fullArgs = lakeArgs;
-  if (lakeBin.endsWith(".mjs") || lakeBin.endsWith(".js")) {
-    exe = process.execPath;
-    fullArgs = [lakeBin, ...lakeArgs];
-  }
-
-  const env = { ...process.env };
-  if (flags["bwrap-bin"]) env.COMPARATOR_BWRAP = flags["bwrap-bin"];
-  const res = spawnSync(exe, fullArgs, {
-    cwd: projectDir,
-    encoding: "utf8",
-    env,
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 600_000,
-    windowsHide: true,
-  });
-
-  if (res.error) {
-    const receipt = {
-      ...baseReceipt,
-      diagnostic_note: res.error.message,
-      result: "unavailable",
-      sandbox: useSandbox ? "bubblewrap" : "none",
-    };
-    return { exitCode: 2, receipt, stderr: res.error.message, stdout: "" };
-  }
-
+/**
+ * Tier-1 ONLY diagnostic fallback on native Windows where upstream Lean 4.36 `lake comparator`
+ * fails to resolve POSIX `git` even with --inadvisably-no-sandbox.
+ * Recursively checks theorem type AND transitive specification constant definitions (M6).
+ * Never invoked in --mode authoritative; never emits result="accepted".
+ */
 function runWindowsDiagnosticLeanEnv({
   baseReceipt,
   lakeBin,
   parsedConfig,
   projectDir,
   timeoutMs,
+  toolchainEnv,
 }) {
-  // Tier-1 ONLY diagnostic fallback on native Windows where upstream Lean 4.36 `lake comparator`
-  // fails to resolve POSIX `git` even with --inadvisably-no-sandbox.
-  // Never invoked in --mode authoritative; never emits result="accepted".
   const buildRes = spawnSync(
     lakeBin,
     ["build", parsedConfig.challenge_module, parsedConfig.solution_module],
     {
       cwd: projectDir,
       encoding: "utf8",
+      env: toolchainEnv,
       maxBuffer: 16 * 1024 * 1024,
       timeout: timeoutMs,
       windowsHide: true,
@@ -514,17 +425,56 @@ function runWindowsDiagnosticLeanEnv({
       );
 
   const theoremsLean = `[${parsedConfig.theorem_names.map(leanNameExpr).join(", ")}]`;
+  const holesLean = `[${parsedConfig.definition_names.map(leanNameExpr).join(", ")}]`;
   const axiomsLean = `[${parsedConfig.permitted_axioms.map(leanNameExpr).join(", ")}]`;
   const leanSrc = [
     "import Lean",
     "import Lean.Util.CollectAxioms",
     "open Lean",
     "",
+    "partial def checkSpecClosure (chalEnv solEnv : Environment) (holes : List Name) (visited : NameSet) (c : Name) : IO (Bool × NameSet) := do",
+    "  if visited.contains c || holes.contains c then return (true, visited)",
+    "  let visited := visited.insert c",
+    "  match chalEnv.find? c, solEnv.find? c with",
+    "  | some cInfo, some sInfo =>",
+    "    if cInfo.levelParams != sInfo.levelParams || cInfo.type != sInfo.type then",
+    '      IO.eprintln s!"SPEC_CLOSURE_TYPE_MISMATCH: {c}"',
+    "      return (false, visited)",
+    "    let valOk := match cInfo, sInfo with",
+    "      | .defnInfo cv, .defnInfo sv => cv.value == sv.value",
+    "      | .inductInfo ci, .inductInfo si => ci.ctors == si.ctors && ci.numParams == si.numParams && ci.numIndices == si.numIndices",
+    "      | .ctorInfo ci, .ctorInfo si => ci.induct == si.induct && ci.cidx == si.cidx && ci.numParams == si.numParams && ci.numFields == si.numFields",
+    "      | .axiomInfo _, .axiomInfo _ => true",
+    "      | .thmInfo _, .thmInfo _ => true",
+    "      | .opaqueInfo _, .opaqueInfo _ => true",
+    "      | .quotInfo _, .quotInfo _ => true",
+    "      | .recInfo _, .recInfo _ => true",
+    "      | _, _ => false",
+    "    if !valOk then",
+    '      IO.eprintln s!"SPEC_CLOSURE_DEFN_MISMATCH: {c} definition body altered in solution"',
+    "      return (false, visited)",
+    "    let mut ok := true",
+    "    let mut vis := visited",
+    "    let deps := match cInfo with",
+    "      | .defnInfo cv => cv.type.getUsedConstants ++ cv.value.getUsedConstants",
+    "      | .inductInfo ci => ci.type.getUsedConstants ++ ci.ctors.toArray",
+    "      | _ => cInfo.type.getUsedConstants",
+    "    for dep in deps do",
+    "      let (dOk, dVis) ← checkSpecClosure chalEnv solEnv holes vis dep",
+    "      vis := dVis",
+    "      if !dOk then ok := false",
+    "    return (ok, vis)",
+    "  | none, _ => return (true, visited)",
+    "  | some _, none =>",
+    '    IO.eprintln s!"SPEC_CLOSURE_MISSING_IN_SOLUTION: {c}"',
+    "    return (false, visited)",
+    "",
     "def main : IO UInt32 := do",
     "  initSearchPath (← findSysroot)",
     `  let chalEnv ← importModules #[{ module := ${leanNameExpr(parsedConfig.challenge_module)} }] {}`,
     `  let solEnv ← importModules #[{ module := ${leanNameExpr(parsedConfig.solution_module)} }] {}`,
     `  let targets : List Name := ${theoremsLean}`,
+    `  let holes : List Name := ${holesLean}`,
     `  let permitted : List Name := ${axiomsLean}`,
     "  let mut failed := false",
     "  for thm in targets do",
@@ -534,13 +484,22 @@ function runWindowsDiagnosticLeanEnv({
     '        IO.eprintln s!"STATEMENT_MISMATCH: {thm} type in solution does not match challenge"',
     "        failed := true",
     "      else",
-    '        let (axs, _) ← Core.CoreM.toIO (Lean.collectAxioms thm) { fileName := "<audit>", fileMap := default } { env := solEnv }',
-    "        let bad := axs.toList.filter (fun ax => !permitted.contains ax)",
-    "        if !bad.isEmpty then",
-    '          IO.eprintln s!"FORBIDDEN_AXIOMS: {thm} depends on {bad}"',
+    "        let mut closureOk := true",
+    "        let mut vis : NameSet := {}",
+    "        for dep in cInfo.type.getUsedConstants do",
+    "          let (ok, nextVis) ← checkSpecClosure chalEnv solEnv holes vis dep",
+    "          vis := nextVis",
+    "          if !ok then closureOk := false",
+    "        if !closureOk then",
     "          failed := true",
     "        else",
-    '          IO.println s!"DIAGNOSTIC_THEOREM_OK: {thm} axioms={axs.toList}"',
+    '          let (axs, _) ← Core.CoreM.toIO (Lean.collectAxioms thm) { fileName := "<audit>", fileMap := default } { env := solEnv }',
+    "          let bad := axs.toList.filter (fun ax => !permitted.contains ax)",
+    "          if !bad.isEmpty then",
+    '            IO.eprintln s!"FORBIDDEN_AXIOMS: {thm} depends on {bad}"',
+    "            failed := true",
+    "          else",
+    '            IO.println s!"DIAGNOSTIC_THEOREM_OK: {thm} axioms={axs.toList}"',
     "    | none, _ =>",
     '      IO.eprintln s!"MISSING_CHALLENGE_THEOREM: {thm}"',
     "      failed := true",
@@ -551,7 +510,7 @@ function runWindowsDiagnosticLeanEnv({
     "",
     "#eval do",
     "  let code ← main",
-    "  if code != 0 then throw (IO.userError s!\"Diagnostic check failed (exit {code})\")",
+    '  if code != 0 then throw (IO.userError s!"Diagnostic check failed (exit {code})")',
   ].join("\n");
 
   try {
@@ -559,6 +518,7 @@ function runWindowsDiagnosticLeanEnv({
     const envRes = spawnSync(lakeBin, ["env", "lean", auditFile], {
       cwd: projectDir,
       encoding: "utf8",
+      env: toolchainEnv,
       maxBuffer: 16 * 1024 * 1024,
       timeout: timeoutMs,
       windowsHide: true,
@@ -596,6 +556,211 @@ function runWindowsDiagnosticLeanEnv({
   }
 }
 
+export function runLeanCheck(
+  flags,
+  { preflightFn = preflightBubblewrap, _allowTestOverrides = false } = {},
+) {
+  const mode = flags.mode || "authoritative";
+  if (mode !== "authoritative" && mode !== "diagnostic") {
+    throw new Error(`Invalid --mode "${mode}": expected "authoritative" or "diagnostic".`);
+  }
+  const proofScope = flags["proof-scope"];
+  if (!ALLOWED_PROOF_SCOPES.has(proofScope)) {
+    throw new Error(
+      `Invalid --proof-scope "${proofScope}": must be one of [${[...ALLOWED_PROOF_SCOPES].join(", ")}] (unrestricted "implementation" is disallowed).`,
+    );
+  }
+  if (mode === "authoritative") {
+    if (flags["allow-inadvisable-no-sandbox"]) {
+      throw new Error(
+        "`--allow-inadvisable-no-sandbox` is forbidden in `--mode authoritative`; use `--mode diagnostic` for local non-authoritative feedback.",
+      );
+    }
+    if (!_allowTestOverrides) {
+      if (flags["lake-bin"] || flags["bwrap-bin"] || process.env.COMPARATOR_BWRAP) {
+        throw new Error(
+          "Binary overrides (--lake-bin, --bwrap-bin, COMPARATOR_BWRAP) are forbidden in `--mode authoritative`.",
+        );
+      }
+    }
+    if (!flags["challenge-export"]) {
+      throw new Error(
+        "`--mode authoritative` requires `--challenge-export <trusted-challenge.ndjson>` built from an independently approved specification.",
+      );
+    }
+    if (!flags["challenge-commit"]) {
+      throw new Error(
+        "`--mode authoritative` requires `--challenge-commit <approved-commit-oid>` identifying the trusted challenge revision.",
+      );
+    }
+    if (!flags["trusted-toolchain"]) {
+      throw new Error(
+        "`--mode authoritative` requires `--trusted-toolchain <path>` to prevent candidate toolchain substitution.",
+      );
+    }
+    if (!flags["trusted-manifest"]) {
+      throw new Error(
+        "`--mode authoritative` requires `--trusted-manifest <path>` to prevent candidate dependency substitution.",
+      );
+    }
+  }
+  if (!flags.config) {
+    throw new Error("`--config <trusted-comparator.json>` is required.");
+  }
+
+  const projectDir = path.resolve(flags["project-dir"] || process.cwd());
+  const configPath = path.resolve(flags.config);
+  if (!fs.existsSync(configPath)) {
+    throw new Error(`Trusted comparator config not found: ${configPath}`);
+  }
+  const configBytes = fs.readFileSync(configPath);
+  const parsedConfig = validateComparatorConfig(
+    parseStrictJson(configBytes.toString("utf8"), "comparator.json"),
+  );
+
+  const toolchainPath = path.join(projectDir, "lean-toolchain");
+  const manifestPath = path.join(projectDir, "lake-manifest.json");
+  if (!fs.existsSync(toolchainPath)) {
+    throw new Error(`Pinned lean-toolchain file missing in ${projectDir}.`);
+  }
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(
+      `Pinned lake-manifest.json missing in ${projectDir}; lake comparator requires an existing manifest.`,
+    );
+  }
+  const candidateToolchainBytes = fs.readFileSync(toolchainPath);
+  const candidateManifestBytes = fs.readFileSync(manifestPath);
+  const toolchain = assertSupportedLeanToolchain(candidateToolchainBytes.toString("utf8"));
+
+  if (flags["trusted-toolchain"]) {
+    const trustedTcPath = path.resolve(flags["trusted-toolchain"]);
+    if (!fs.existsSync(trustedTcPath)) {
+      throw new Error(`Trusted toolchain file not found: ${trustedTcPath}`);
+    }
+    const trustedTcBytes = fs.readFileSync(trustedTcPath);
+    if (!trustedTcBytes.equals(candidateToolchainBytes)) {
+      throw new Error(
+        "TRUST_CLOSURE_MISMATCH: candidate lean-toolchain bytes differ from --trusted-toolchain.",
+      );
+    }
+  }
+  if (flags["trusted-manifest"]) {
+    const trustedManPath = path.resolve(flags["trusted-manifest"]);
+    if (!fs.existsSync(trustedManPath)) {
+      throw new Error(`Trusted manifest file not found: ${trustedManPath}`);
+    }
+    const trustedManBytes = fs.readFileSync(trustedManPath);
+    if (!trustedManBytes.equals(candidateManifestBytes)) {
+      throw new Error(
+        "TRUST_CLOSURE_MISMATCH: candidate lake-manifest.json bytes differ from --trusted-manifest.",
+      );
+    }
+  }
+
+  let challengeExportPath = null;
+  let challengeExportSha = null;
+  if (flags["challenge-export"]) {
+    challengeExportPath = path.resolve(flags["challenge-export"]);
+    if (!fs.existsSync(challengeExportPath)) {
+      throw new Error(`Trusted challenge export not found: ${challengeExportPath}`);
+    }
+    challengeExportSha = sha256Hex(fs.readFileSync(challengeExportPath));
+  }
+
+  let challengeCommitOid = null;
+  if (flags["challenge-commit"]) {
+    if (!GIT_OID_RE.test(flags["challenge-commit"])) {
+      throw new Error(
+        `Invalid --challenge-commit "${flags["challenge-commit"]}": expected full lowercase Git OID.`,
+      );
+    }
+    challengeCommitOid = flags["challenge-commit"];
+  }
+
+  const effectiveBwrapBin =
+    mode === "authoritative" && !_allowTestOverrides
+      ? "bwrap"
+      : flags["bwrap-bin"] || process.env.COMPARATOR_BWRAP || "bwrap";
+  const bwrapCheck = preflightFn(effectiveBwrapBin);
+  const checkerPolicy = flags.paranoid ? "comparator-paranoid" : "comparator-kernel";
+
+  const baseReceipt = {
+    candidate_commit_oid: tryReadGitHeadOid(projectDir),
+    challenge_commit_oid: challengeCommitOid,
+    challenge_config_sha256: sha256Hex(configBytes),
+    challenge_export_sha256: challengeExportSha,
+    checker_policy: checkerPolicy,
+    dependency_manifest_sha256: sha256Hex(candidateManifestBytes),
+    mode,
+    overrides_used: Boolean(flags["lake-bin"] || flags["bwrap-bin"] || process.env.COMPARATOR_BWRAP),
+    permitted_axioms: parsedConfig.permitted_axioms,
+    proof_scope: proofScope,
+    receipt_version: 1,
+    theorem_names: parsedConfig.theorem_names,
+    toolchain,
+  };
+
+  if (!bwrapCheck.available) {
+    if (mode === "authoritative" || !flags["allow-inadvisable-no-sandbox"]) {
+      const receipt = {
+        ...baseReceipt,
+        diagnostic_note: bwrapCheck.reason,
+        result: "unavailable",
+        sandbox: "none",
+      };
+      return { exitCode: 2, receipt, stderr: bwrapCheck.reason, stdout: "" };
+    }
+  }
+
+  const useSandbox = bwrapCheck.available;
+  const lakeBin = flags["lake-bin"] || "lake";
+  const lakeArgs = ["comparator", `--config=${configPath}`];
+  if (challengeExportPath) {
+    lakeArgs.push(`--challenge-from-export=${challengeExportPath}`);
+  }
+  if (flags.paranoid) {
+    lakeArgs.push("--paranoid");
+  }
+  if (!useSandbox) {
+    lakeArgs.push("--inadvisably-no-sandbox");
+  }
+
+  const timeoutMs = flags["timeout-ms"] ? Number(flags["timeout-ms"]) : 600_000;
+  const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 600_000;
+  let exe = lakeBin;
+  let fullArgs = lakeArgs;
+  if (lakeBin.endsWith(".mjs") || lakeBin.endsWith(".js")) {
+    exe = process.execPath;
+    fullArgs = [lakeBin, ...lakeArgs];
+  }
+
+  // Force ELAN_TOOLCHAIN explicitly so candidate directory overrides cannot switch toolchains (H2)
+  const env = { ...process.env, ELAN_TOOLCHAIN: toolchain };
+  if (mode === "authoritative" && !_allowTestOverrides) {
+    delete env.COMPARATOR_BWRAP;
+  } else if (flags["bwrap-bin"]) {
+    env.COMPARATOR_BWRAP = flags["bwrap-bin"];
+  }
+
+  const res = spawnSync(exe, fullArgs, {
+    cwd: projectDir,
+    encoding: "utf8",
+    env,
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: safeTimeout,
+    windowsHide: true,
+  });
+
+  if (res.error) {
+    const receipt = {
+      ...baseReceipt,
+      diagnostic_note: res.error.message,
+      result: "unavailable",
+      sandbox: useSandbox ? "bubblewrap" : "none",
+    };
+    return { exitCode: 2, receipt, stderr: res.error.message, stdout: "" };
+  }
+
   const code = res.status ?? 2;
   if (
     code === 2 &&
@@ -612,9 +777,11 @@ function runWindowsDiagnosticLeanEnv({
       lakeBin,
       parsedConfig,
       projectDir,
-      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 600_000,
+      timeoutMs: safeTimeout,
+      toolchainEnv: env,
     });
   }
+
   let result;
   let exitCode;
   if (code === 0) {
