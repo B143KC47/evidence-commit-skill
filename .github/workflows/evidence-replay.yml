@@ -1,0 +1,104 @@
+# Protected CI Replay Note:
+# Because GitHub executes `pull_request` workflows from the PR merge ref, protect `.github/workflows/**`
+# with GitHub Rulesets (Required Workflows) or `CODEOWNERS` review so untrusted PRs cannot weaken this workflow.
+
+name: Evidence Replay
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      has_groups: ${{ steps.plan.outputs.has_groups }}
+    steps:
+      - name: Check out trusted verifier from base ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-verifier
+          persist-credentials: false
+
+      - name: Check out candidate PR history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: candidate-repo
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Plan stateless per-commit replay matrix
+        id: plan
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          VERIFIER="$PWD/trusted-verifier/skills/evidence-commit/scripts/proof_commit.mjs"
+          if ! node "$VERIFIER" --help 2>/dev/null | grep -q "reverify"; then
+            echo "Base branch verifier predates stateless reverify; bootstrap pass."
+            echo "groups=[]" >> "$GITHUB_OUTPUT"
+            echo "has_groups=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cd candidate-repo
+          PLAN=$(node "$VERIFIER" reverify --plan --require verified-only --base "$BASE_SHA" --head "$HEAD_SHA")
+          printf '%s\n' "$PLAN"
+          GROUPS=$(printf '%s' "$PLAN" | node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync(0, "utf8")); process.stdout.write(JSON.stringify(p.groups));')
+          HAS=$(printf '%s' "$PLAN" | node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync(0, "utf8")); process.stdout.write(p.groups.length > 0 ? "true" : "false");')
+          echo "groups=$GROUPS" >> "$GITHUB_OUTPUT"
+          echo "has_groups=$HAS" >> "$GITHUB_OUTPUT"
+
+  replay:
+    needs: plan
+    if: needs.plan.outputs.has_groups == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJson(needs.plan.outputs.groups) }}
+    runs-on: ${{ matrix.leg.runs_on }}
+    steps:
+      - name: Check out trusted verifier from base ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-verifier
+          persist-credentials: false
+
+      - name: Check out candidate PR history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: candidate-repo
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Replay every commit in clean snapshot
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LEG_PLATFORM: ${{ matrix.leg.platform }}
+        run: |
+          VERIFIER="$PWD/trusted-verifier/skills/evidence-commit/scripts/proof_commit.mjs"
+          cd candidate-repo
+          node "$VERIFIER" reverify \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --platform "$LEG_PLATFORM" \
+            --require verified-only

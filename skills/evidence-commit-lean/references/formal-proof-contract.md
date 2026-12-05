@@ -15,7 +15,7 @@ Lean 4 kernel checking directly answers **only the first question**:
 
 | `proof_scope` | Meaning | Additional Evidence Expected |
 | :--- | :--- | :--- |
-| `mathematical_model` | Proves a property of an abstract mathematical model or algorithm | For non-Lean production code, pair with empirical differential/property tests via `proof_commit.mjs record` |
+| `mathematical_model` | Proves a property of an abstract mathematical model or algorithm | For non-Lean production code, pair with empirical differential/property tests via `proof_commit.mjs commit` |
 | `lean_definition` | Proves a property of a specified Lean definition | Audit runtime entry points, FFI, and `@[implemented_by]` overrides separately |
 | `implementation_refinement` | Establishes a formal refinement relation between an implementation representation and its specification | Document the extraction/compilation trust boundary |
 
