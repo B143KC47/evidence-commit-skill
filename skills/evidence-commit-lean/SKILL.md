@@ -21,8 +21,9 @@ Never treat plain `lake build` or `lake check` exit code `0` as proof that the i
 ## Usage With `evidence-commit`
 ```bash
 # Authoritative Linux / protected-CI run (trusted closure must live outside candidate control)
-node <core-skill-dir>/scripts/proof_commit.mjs record --phase after -- \
-  node <lean-skill-dir>/scripts/verify_lean.mjs check \
+node <core-skill-dir>/scripts/proof_commit.mjs commit \
+  -m "feat(proof): prove add_zero_demo under trusted challenge" \
+  -- node <lean-skill-dir>/scripts/verify_lean.mjs check \
     --config /trusted/comparator.json \
     --challenge-export /trusted/challenge.ndjson \
     --challenge-commit <approved-base-commit-oid> \

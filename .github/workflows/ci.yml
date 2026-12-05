@@ -31,12 +31,15 @@ jobs:
       - name: Syntax check
         run: |
           node --check skills/evidence-commit/scripts/proof_commit.mjs
-          node --check skills/evidence-commit/scripts/lib/run_lock.mjs
-          node --check skills/evidence-commit/scripts/lib/canonical.mjs
-          node --check skills/evidence-commit/scripts/lib/code_quotes.mjs
-          node --check skills/evidence-commit/scripts/lib/provenance.mjs
+          node --check skills/evidence-commit/scripts/lib/shell_tokens.mjs
+          node --check skills/evidence-commit/scripts/lib/git_tree.mjs
           node --check skills/evidence-commit/scripts/lib/media_mp4.mjs
+          node --check skills/evidence-commit/scripts/lib/media.mjs
+          node --check skills/evidence-commit/scripts/lib/message.mjs
+          node --check skills/evidence-commit/scripts/lib/reverify.mjs
+          node --check skills/evidence-commit/scripts/lib/pr_dashboard.mjs
           node --check skills/evidence-commit-lean/scripts/verify_lean.mjs
+          node --check evals/run_ab_eval.mjs
 
       - name: Run automated test suite
         run: node --test tests/*.test.mjs
