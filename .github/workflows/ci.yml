@@ -39,6 +39,7 @@ jobs:
           node --check skills/evidence-commit/scripts/lib/reverify.mjs
           node --check skills/evidence-commit/scripts/lib/pr_dashboard.mjs
           node --check skills/evidence-commit-lean/scripts/verify_lean.mjs
+          node --check evals/run_ab_eval.mjs
 
       - name: Run automated test suite
         run: node --test tests/*.test.mjs
