@@ -44,7 +44,7 @@ test("R1: Stateless reverify & --plan replay Red->Green and Output-flip commits 
     gitIn(originDir, "commit", "-m", "seed");
     gitIn(originDir, "checkout", "-b", "feat/stack");
 
-    // Commit 1: Red -> Green bugfix with --overlay
+    // Commit 1: Red -> Green bugfix with --overlay (explicitly test Node 22 `--test-reporter=tap` YAML duration_ms resilience!)
     fs.mkdirSync(path.join(originDir, "tests"), { recursive: true });
     fs.writeFileSync(
       path.join(originDir, "tests", "calc.test.mjs"),
@@ -65,6 +65,7 @@ test("R1: Stateless reverify & --plan replay Red->Green and Output-flip commits 
         "--",
         "node",
         "--test",
+        "--test-reporter=tap",
         "tests/calc.test.mjs",
       ]).status,
       0,

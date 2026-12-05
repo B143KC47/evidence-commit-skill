@@ -65,9 +65,13 @@ test("C1: POSIX token codec round-trips losslessly and validateSnapshotArgv bloc
     () => validateSnapshotArgv(["node", "../outside.mjs"], { repoRoot: "/repo" }),
     /escapes snapshot directory/,
   );
-  // C1 regressions: argv[0] ./../ traversal, file:// URIs, -I../ flag attached paths, ~ home, and custom /opt/node paths
+  // C1 regressions: argv[0] ./../ traversal (even when tmpDir === "/tmp" on Linux!), repo-relative tests/tmp/foo allowed, file: URIs, -I../ flag attached paths
+  assert.deepEqual(
+    validateSnapshotArgv(["node", "tests/tmp/fixture.mjs"], { repoRoot: "/repo", tmpDir: "/tmp" }),
+    ["node", "tests/tmp/fixture.mjs"],
+  );
   assert.throws(
-    () => validateSnapshotArgv(["./../../../tmp/evil.sh"], { repoRoot: "/repo" }),
+    () => validateSnapshotArgv(["./../../../tmp/evil.sh"], { repoRoot: "/repo", tmpDir: "/tmp" }),
     /escapes snapshot directory/,
   );
   assert.throws(

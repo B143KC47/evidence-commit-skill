@@ -214,6 +214,7 @@ export function parseContributorSpecs(rawList, flagLabel = "--reviewed-by") {
 export function normalizeLineForComparison(lineText) {
   return String(lineText ?? "")
     .replace(/\s*\(\d+(?:\.\d+)?\s*m?s\)\s*$/i, "")
+    .replace(/\bduration_ms:\s*\d+(?:\.\d+)?\b/gi, "duration_ms: <ms>")
     .replace(/\b\d+(?:\.\d+)?\s*ms\b/gi, "<ms>")
     .replace(/\b0x[0-9a-fA-F]{4,}\b/g, "0xADDR")
     .replace(/[ \t]+/g, " ")
@@ -224,12 +225,13 @@ function isLowSignalLine(lineText) {
   const t = String(lineText ?? "");
   const trimmed = t.trim();
   if (!trimmed) return true;
-  if (/^(?:TAP version \d+|1\.\.\d+|#\s*Subtest:)/i.test(trimmed)) return true;
+  if (/^(?:TAP version \d+|1\.\.\d+|#\s*Subtest:|---|\.\.\.)$/i.test(trimmed)) return true;
   if (/^(?:#|ℹ|i)\s*(?:tests|suites)\s+\d+$/i.test(trimmed)) return true;
   if (/^(?:#|ℹ|i)\s*(?:skipped|todo|cancelled|fail)\s+0$/i.test(trimmed)) return true;
-  if (/^(?:#|ℹ|i)\s*duration_ms\b/i.test(trimmed)) return true;
+  if (/^(?:(?:#|ℹ|i)\s*)?duration_ms\b/i.test(trimmed)) return true;
+  if (/^(?:type|failureType|operator|code|name|stack):\s*\S/i.test(trimmed)) return true;
   if (/^(?:✖|×)\s*failing tests:\s*$/i.test(trimmed)) return true;
-  if (/^\s+at\s+\S/.test(t) || /^(?:file:\/\/\/|node:internal\b)/.test(trimmed)) return true;
+  if (/^\s+at\s+\S/.test(t) || /^(?:file:\/\/\/|node:internal\b|location:\s*)/.test(trimmed)) return true;
   if (/^[}\]);,\^]+$/.test(trimmed)) return true;
   if (containsTempOrHomePath(t)) return true;
   return false;

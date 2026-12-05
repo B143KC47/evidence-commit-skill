@@ -84,6 +84,17 @@ function normSlashLower(p) {
     .toLowerCase();
 }
 
+function matchesSensitiveRoot(rawCandidate, sensitiveRoots) {
+  const s = String(rawCandidate || "")
+    .replace(/^file:\/\/\/?/i, "/")
+    .replace(/\\/g, "/")
+    .toLowerCase();
+  for (const root of sensitiveRoots) {
+    if (s === root || s.startsWith(`${root}/`)) return true;
+  }
+  return false;
+}
+
 export function validateSnapshotArgv(
   argv,
   { candidatePathsSet = null, homeDir = os.homedir(), repoRoot = "", tmpDir = os.tmpdir() } = {},
@@ -109,14 +120,21 @@ export function validateSnapshotArgv(
 
   for (let i = 0; i < clean.length; i++) {
     const tok = clean[i];
-    const slashLower = tok.replace(/\\/g, "/").toLowerCase();
+    const isShortFlagWithAttachedVal = i > 0 ? /^-[A-Za-z](.+)$/.exec(tok) : null;
+    const valCandidate =
+      i > 0 && tok.startsWith("--") && tok.includes("=")
+        ? tok.slice(tok.indexOf("=") + 1)
+        : isShortFlagWithAttachedVal
+          ? isShortFlagWithAttachedVal[1]
+          : tok;
 
-    for (const root of sensitiveRoots) {
-      if (slashLower.includes(root)) {
-        throw new Error(
-          `Snapshot argv[${i}] references local workspace, temp, or home directory; use repo-relative paths.`,
-        );
-      }
+    if (
+      matchesSensitiveRoot(tok, sensitiveRoots) ||
+      matchesSensitiveRoot(valCandidate, sensitiveRoots)
+    ) {
+      throw new Error(
+        `Snapshot argv[${i}] references local workspace, temp, or home directory; use repo-relative paths.`,
+      );
     }
 
     if (/(?:^|[=:,])file:/i.test(tok) || /^-[A-Za-z]+file:/i.test(tok)) {
@@ -142,7 +160,6 @@ export function validateSnapshotArgv(
     }
 
     // Check `..` traversal & host paths even inside `-I../foo` or `--flag=val`
-    const isShortFlagWithAttachedVal = /^-[A-Za-z](.+)$/.exec(tok);
     const valPart =
       tok.startsWith("--") && tok.includes("=")
         ? tok.slice(tok.indexOf("=") + 1)
